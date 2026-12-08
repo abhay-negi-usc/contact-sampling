@@ -58,7 +58,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 SUNRISE_REPO = Path("/home/rp/abhay_ws/sunrise-wrapper-abhay")
-BULK = Path("/media/rp/Elements1/abhay_ws/contact-sampling/hook_rl/deploy")
+# HOOK_DEPLOY_DIR: a local copy of the deploy folder (2026-12-08: the external drive has unreadable sectors)
+BULK = Path(__import__("os").environ.get("HOOK_DEPLOY_DIR", "/media/rp/Elements1/abhay_ws/contact-sampling/hook_rl/deploy"))
 N_WAYPOINTS = 5
 TAIL_S = 0.05  # s of samples at a chunk's end whose median is the observed wrench
 GRAVITY = np.array([0.0, 0.0, -9.81])  # base frame (the iiwa stands on the table)
@@ -800,6 +801,14 @@ def sim_worker(job):
             except RobotFault:
                 rec["own_pull_caught"] = None
         rec["outcome"] = end if end.startswith(("guard", "robot fault")) else outcome(rec)
+        if kw.get("save_episodes"):  # the robot command's episode file (cmd_robot), plus the sim's own judgement
+            np.savez(Path(kw["save_episodes"]) / f"episode_{int(i):04d}.npz",
+                     **{k: np.array([st[k] for st in steps]) for k in ("T_bf", "q", "x", "action", "w_hook")
+                        if steps and all(k in st for st in steps)},
+                     **({f"chunk_{k}": np.concatenate([c[k] for c in chunks]) for k in ("t", "T", "raw", "w_hook", "step")}
+                        if chunks else {}),
+                     T_base_bel=T_base_bel, T_true=T_true, T_fh=T_fh, belief_error=np.asarray(err, float),
+                     case=int(i), record=json.dumps({k: v for k, v in rec.items()}, default=str))
         out.append(rec)
     return out
 
@@ -838,6 +847,10 @@ def cmd_sim(args):
                                         "joint_margin", "force_limit", "torque_limit", "pull_test",
                                         "no_limit_avoidance", "start_seed")}
     kw["cell_def"] = cell_def(args)
+    kw["save_episodes"] = None
+    if args.save_episodes:
+        kw["save_episodes"] = str(args.out_dir / "episodes")
+        (args.out_dir / "episodes").mkdir(parents=True, exist_ok=True)
     jobs = [(args.policy, cases[w::args.workers], ids[w::args.workers], kw) for w in range(args.workers)]
     with mp.get_context("fork").Pool(args.workers) as pool:
         recs = sorted([r for part in pool.map(sim_worker, jobs) for r in part], key=lambda r: r["case"])
@@ -1053,6 +1066,8 @@ def main():
     sm.add_argument("--sensor-bias", type=float, nargs=6, default=[0.0] * 6)
     sm.add_argument("--sensor-noise", type=float, nargs=2, default=[0.0, 0.0], metavar=("N", "NM"))
     sm.add_argument("--compare", type=Path, help="kuka_hook_sim.py eval episodes.csv of the same cases")
+    sm.add_argument("--save-episodes", action="store_true",
+                    help="write OUT/episodes/episode_NNNN.npz per case (cmd_robot's format: 10 ms chunk samples, T_true)")
     sm.add_argument("--start-seed", choices=["assembled", "continuation"], default="assembled",
                     help="IK seed of the starts: the assembled configuration (kuka_hook_sim's) or the one reached by "
                          "following the reference path back from it")
