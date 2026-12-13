@@ -64,15 +64,31 @@ parser.add_argument("--results-root", default="/home/rp/abhay_ws/sunrise-wrapper
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--duration-s", type=float)
 parser.add_argument("--screenshot", help="on exit, save the view to this png")
+parser.add_argument("--screenshot-ui", action="store_true", help="include the panels in the screenshot even when headless")
 parser.add_argument("--cuda", action="store_true", help="let Warp use CUDA (default: hidden; the FK runs on the CPU)")
 parser.add_argument("--adapter-mm", type=float, help="how far the holder's adapter reaches below the flange face "
                                                      "(default: down to the collar, kuka_hook_holder)")
 parser.add_argument("--no-holder", action="store_true", help="don't draw the hook's holder")
 parser.add_argument("--estimator-plot", action="store_true", help="(the default now) open the estimator error window")
 parser.add_argument("--no-estimator-plot", action="store_true", help="start with the estimator error window closed")
-parser.add_argument("--mode-panel", choices=("cone", "route", "both", "none"), default="cone",
+parser.add_argument("--part", choices=("hook", "clip"), default="hook",
+                    help="the parts drawn (2026-12-12): hook + eyelet (contact-sampling meshes), or clip + rail (the checked "
+                         "CAD, --cad-dir); --flange-to-hook / --success-flange are then the clip's mount and seat")
+parser.add_argument("--cad-dir", default="/home/rp/abhay_ws/sunrise-wrapper-abhay/assets/cad/clip",
+                    help="--part clip: Clip.obj and Rail.obj (metres, assembled placement)")
+parser.add_argument("--mode-labels", default="/home/rp/abhay_ws/sim_local/viewer_clip/cone_clip_w0.npz",
+                    help="graph panel: labelled contact poses (contact_cone_modes.py npz: pose x y z mm a b c deg, labels)")
+parser.add_argument("--mode-transitions", default="/home/rp/abhay_ws/sim_local/viewer_clip/transitions_clip.json",
+                    help="graph panel: mode transitions in the sim sweeps (cone_transitions.py json)")
+parser.add_argument("--mode-frame-g", type=float, nargs=3, default=[-0.25, 0.0, -1.0], metavar=("GX", "GZ", "GB"),
+                    help="graph panel: the labelled poses' frame offset T(G) = [Ry(gb deg), (gx, 0, gz) mm] (the clip "
+                         "maps' G2), undone so they are in the CAD (calibrated) frame; 0 0 0 for none")
+parser.add_argument("--mode-radius", type=float, default=3.0, help="graph panel: mm-eq to the nearest labelled pose, else free")
+parser.add_argument("--mode-panel", choices=("cone", "route", "graph", "both", "none"), default=None,
                     help="contact-mode panel: cone = the data-driven constraint-cone + HDBSCAN modes the controller's sim "
-                         "modal recovery uses (default, 2026-12-12); route = the older sim-only route-mode graph")
+                         "modal recovery uses (hook default, 2026-12-12); route = the older sim-only route-mode graph; "
+                         "graph = the constraint-cone + HDBSCAN modes as a transition graph (clip default; --mode-labels, "
+                         "--mode-transitions)")
 parser.add_argument("--mode-bank", default="/home/rp/abhay_ws/sim_local/auto_traj/deploy_hook/bank.npz",
                     help="cone panel: the modal bank (labelled mode poses; auto_traj_modal_bank.py)")
 parser.add_argument("--estimate", choices=("hook", "eyelet", "both"), default="eyelet",
@@ -81,6 +97,12 @@ parser.add_argument("--estimate", choices=("hook", "eyelet", "both"), default="e
                          "estimated hook (true eyelet x inv(estimated eyelet) x hook: on the real hook when the estimate "
                          "is right), or both")
 args = parser.parse_args()
+if args.mode_panel is None:
+    args.mode_panel = "graph" if args.part == "clip" else "cone"
+if args.part == "clip":
+    args.no_holder = True
+    if tuple(args.eye) == (1.35, 0.55, 0.75) and tuple(args.lookat) == (0.42, -0.15, 0.2):  # the hook's defaults: aim at the rail
+        args.eye, args.lookat = (1.05, 0.25, 0.42), (0.64, -0.13, 0.06)
 if not args.cuda:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""  # before Warp loads: no CUDA context, the GPU left to the run
 
@@ -144,11 +166,27 @@ class Tint:
             self.model.shape_color.assign(self.colors if synced else self.grey)
 
 
+CLIP_MESH_TO_FRAME = (np.array([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], float), np.array([-1.613, 0.0, 5.248]))  # calibration.yaml
+
+
+def clip_part(name):
+    """A checked clip CAD mesh (metres, assembled placement) in the clip hole / peg frame (calibration.yaml: mesh_to_frame)."""
+    m = trimesh.load(Path(args.cad_dir) / name, force="mesh")
+    R, t = CLIP_MESH_TO_FRAME
+    v = ((m.vertices * 1000.0) @ R.T + t) * 1e-3
+    return newton.Mesh(v.astype(np.float32), np.asarray(m.faces, dtype=np.int32).reshape(-1)), v
+
+
 class Parts:
-    """The hook and its holder on the flange, the real eyelet and the estimated (believed) one: drawn each frame."""
+    """The hook and its holder on the flange, the real eyelet and the estimated (believed) one: drawn each frame.
+    --part clip: the clip on the flange and the rail (the same names are kept: hook = the part on the flange)."""
 
     def __init__(self):
-        self.hook, self.eyelet = part("hook", HOOK_YAW_DEG), part("eyelet", EYELET_YAW_DEG)
+        if args.part == "clip":
+            (self.hook, self.peg_v), (self.eyelet, _) = clip_part("Clip.obj"), clip_part("Rail.obj")
+        else:
+            self.hook, self.eyelet = part("hook", HOOK_YAW_DEG), part("eyelet", EYELET_YAW_DEG)
+            self.peg_v = None
         self.holder, self.belief_shown = {}, False  # holder meshes per mount (a replay's episodes carry their own)
 
     @staticmethod
@@ -180,8 +218,8 @@ class Parts:
 class Legend:
     """Which eyelet is which, while both are drawn (bottom right, clear of the panels)."""
 
-    ROWS = (("hook", 1.0, "real hook (measured)"),
-            ("eyelet", 1.0, "real eyelet (true pose)"),
+    ROWS = (("hook", 1.0, "real clip (measured)" if args.part == "clip" else "real hook (measured)"),
+            ("eyelet", 1.0, "real rail (true pose)" if args.part == "clip" else "real eyelet (true pose)"),
             ("estimate", BELIEF_OPACITY, {"hook": "estimated hook (where the estimate puts it)",
                                           "eyelet": "estimated eyelet (belief: the pose the policy acts in)",
                                           "both": "estimate: hook and eyelet as the belief has them"}[args.estimate]))
@@ -629,6 +667,138 @@ class ConeModes:
         imgui.end()
 
 
+class ConeGraph:
+    """The constraint-cone + HDBSCAN contact modes as a graph (2026-12-12, --mode-panel graph; the clip's default).
+    Nodes: free space, the modes (size: share of the sim rows) and the seat; arrows: the mode-to-mode transitions seen in
+    the sim sweeps (width: log count). The part's TRUE mode (its pose in the real hole) is filled blue, its BELIEVED mode
+    (its pose in the estimated hole) ringed green, the last transitions of the true mode drawn as blue arrows, and the
+    seat filled once the true pose is within the success tolerance. Classification: the nearest labelled contact pose
+    within --mode-radius mm-eq (1 deg = 0.52 mm; for the clip the position along the rail is ignored, the rail being an
+    extrusion), else free. Mode names come from the data (c0..); the short descriptions are for reading only."""
+
+    SIZE = (440.0, 340.0)
+    LEV = 0.52
+    DESC = {"clip": {"c1": "rail-top push", "c4": "right arm on the rail edge", "c5": "c4, rolled", "c6": "c4, yawed",
+                     "c0": "jam, 3 constraints", "c3": "pitched, arm under the lip", "c2": "pitched, arm under the lip"}}
+    TOL = {"clip": ((3.0, None, 3.0), 3.0), "hook": ((5.0, 5.0, 10.0), 15.0)}   # (x, y, z mm), deg; None: not checked
+
+    def __init__(self, labels_npz, transitions_json, frame_g, radius, part):
+        self.ok, self.true, self.bel, self.trail, self.seated = False, None, None, [], False
+        self.d = (np.nan, np.nan)
+        self.part, self.radius = part, radius
+        try:
+            from scipy.spatial import cKDTree
+            z = np.load(labels_npz)
+            P = np.asarray(z["pose"], float)
+            lab = np.asarray(z["labels"], int)
+            gx, gz, gb = frame_g
+            if any(abs(v) > 0 for v in frame_g):  # the rows were logged as T(G) X: X = T(G)^-1 X_g
+                RG = Rotation.from_euler("y", gb, degrees=True)
+                Rr = Rotation.from_euler("ZYX", P[:, 3:], degrees=True)
+                P = np.c_[RG.inv().apply(P[:, :3] - np.array([gx, 0.0, gz])), (RG.inv() * Rr).as_euler("ZYX", degrees=True)]
+            keep = lab >= 0
+            P, lab = P[keep], lab[keep]
+            self.labels = np.array([f"c{k}" for k in lab])
+            self.tree = cKDTree(self.feat(P))
+            T = json.loads(Path(transitions_json).read_text())
+            self.share = {k: float(v) for k, v in (T.get("share_rows") or {}).items()}
+            self.edges = [(k.split("->")[0], k.split("->")[1], int(c)) for k, c in (T.get("edges") or {}).items()]
+            modes = sorted(set(self.labels), key=lambda m: -self.share.get(m, 0.0))
+            zmean = {m: float(P[self.labels == m, 2].mean()) for m in modes}
+            self.nodes = ["FREE"] + modes + ["SEAT"]
+            self.pos = {"FREE": (0.5, 0.05), "SEAT": (0.5, 0.95)}
+            levels = sorted({int(round(zmean[m] / 3.0)) for m in modes}, reverse=True)   # rows by height, 3 mm bins
+            for li, lev in enumerate(levels):
+                ms = sorted((m for m in modes if int(round(zmean[m] / 3.0)) == lev), key=lambda m: -self.share.get(m, 0.0))
+                y = 0.24 + 0.52 * li / max(len(levels) - 1, 1)
+                for k, m in enumerate(ms):
+                    self.pos[m] = ((k + 0.5) / len(ms), y)
+            self.desc = self.DESC.get(part, {})
+            self.ok = True
+            print(f"[view] mode graph: {len(modes)} modes, {len(self.edges)} transition kinds, {len(P)} labelled poses", flush=True)
+        except Exception as e:  # noqa: BLE001 -- the viewer without it
+            print(f"[view] mode graph unavailable ({labels_npz}): {e!r}", flush=True)
+
+    def feat(self, P):
+        P = np.atleast_2d(np.asarray(P, float))
+        cols = [P[:, 0]] + ([] if self.part == "clip" else [P[:, 1]]) + [P[:, 2]] + [P[:, k] * self.LEV for k in (3, 4, 5)]
+        return np.stack(cols, 1)
+
+    def classify(self, p_mm, rv_deg):
+        abc = Rotation.from_rotvec(rv_deg, degrees=True).as_euler("ZYX", degrees=True)
+        d, i = self.tree.query(self.feat(np.r_[p_mm, abc])[0])
+        return (str(self.labels[i]) if d < self.radius else "FREE"), float(d), abc
+
+    def set(self, h_true, h_bel):
+        if not self.ok:
+            return
+        self.true, dt, abc = self.classify(h_true[:3], h_true[3:])
+        self.bel, db, _ = self.classify(h_bel[:3], h_bel[3:])
+        self.d = (dt, db)
+        (tx, ty, tz), tr = self.TOL.get(self.part, self.TOL["clip"])
+        p = h_true[:3]
+        self.seated = (abs(p[0]) <= tx and (ty is None or abs(p[1]) <= ty) and abs(p[2]) <= tz
+                       and np.all(np.abs(abc) <= tr))
+        cur = "SEAT" if self.seated else self.true
+        if not self.trail or self.trail[-1] != cur:
+            self.trail = (self.trail + [cur])[-10:]
+
+    def name(self, m):
+        if m in (None, "FREE"):
+            return "free (no labelled contact pose near)"
+        return f"{m}  ({self.desc[m]})" if m in self.desc else m
+
+    def draw(self, imgui):
+        if not self.ok or self.true is None:
+            return
+        size = imgui.get_io().display_size
+        imgui.set_next_window_pos(imgui.ImVec2(size.x - 12, 150), imgui.Cond_.first_use_ever, imgui.ImVec2(1, 0))
+        imgui.begin("Contact modes: transition graph (constraint cone + HDBSCAN)", None,
+                    imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_collapse)
+        imgui.text(f"true:     {'SEATED' if self.seated else self.name(self.true)}   ({self.d[0]:.1f} mm-eq)")
+        imgui.text_colored(imgui.ImVec4(0.3, 0.85, 0.45, 1.0), f"believed: {self.name(self.bel)}   ({self.d[1]:.1f} mm-eq)")
+        o = imgui.get_cursor_screen_pos()
+        W, H = self.SIZE
+        dl = imgui.get_window_draw_list()
+        col = lambda r, g, b, a=1.0: imgui.get_color_u32(imgui.ImVec4(r, g, b, a))  # noqa: E731
+        xy = lambda m: np.array([o.x + 24 + (W - 48) * self.pos[m][0], o.y + 14 + (H - 28) * self.pos[m][1]])  # noqa: E731
+        rad = lambda m: 13.0 if m in ("FREE", "SEAT") else 9.0 + 17.0 * float(np.sqrt(self.share.get(m, 0.0)))  # noqa: E731
+        V = lambda v: imgui.ImVec2(float(v[0]), float(v[1]))  # noqa: E731
+        cmax = max((c for _, _, c in self.edges), default=1)
+        recent = set(zip(self.trail[:-1], self.trail[1:]))
+        pairs = {(a, b) for a, b, _ in self.edges}
+        for a, b, c in self.edges:
+            if a not in self.pos or b not in self.pos:
+                continue
+            p0, p1 = xy(a), xy(b)
+            u = (p1 - p0) / max(np.linalg.norm(p1 - p0), 1e-6)
+            n = np.array([-u[1], u[0]]) * (3.5 if (b, a) in pairs else 0.0)   # two-way pairs side by side
+            q0, q1 = p0 + u * rad(a) + n, p1 - u * (rad(b) + 2.0) + n
+            on = (a, b) in recent
+            colr = col(0.31, 0.55, 0.95) if on else col(0.62, 0.62, 0.62, 0.75)
+            w = (1.0 + 3.5 * float(np.log1p(c) / np.log1p(cmax))) * (1.6 if on else 1.0)
+            dl.add_line(V(q0), V(q1), colr, w)
+            tip, back = q1, q1 - u * (7.0 + w)
+            side = np.array([-u[1], u[0]]) * (3.5 + 0.6 * w)
+            dl.add_triangle_filled(V(tip), V(back + side), V(back - side), colr)
+        for m in self.nodes:
+            ctr, r = xy(m), rad(m)
+            filled = (m == "SEAT" and self.seated) or (m == self.true and not self.seated)
+            dl.add_circle_filled(V(ctr), r, col(0.31, 0.5, 0.85) if filled else col(0.18, 0.18, 0.2))
+            dl.add_circle(V(ctr), r, col(0.83, 0.63, 0.09) if m == "SEAT" else col(0.7, 0.7, 0.7), 0, 3.0 if m == "SEAT" else 1.0)
+            if m == self.bel:
+                dl.add_circle(V(ctr), r + 5.0, col(0.18, 0.66, 0.31), 0, 3.5)
+            lab = m.lower() if m in ("FREE", "SEAT") else m
+            dl.add_text(V(ctr + np.array([-3.5 * len(lab), -7.0])), col(0.95, 0.95, 0.95), lab)
+            sub = self.desc.get(m, "") + (f"  {100 * self.share[m]:.1f}%" if m in self.share and m != "FREE" else "")
+            if sub:
+                dl.add_text(V(ctr + np.array([-3.1 * len(sub), r + 3.0])), col(0.65, 0.65, 0.65), sub)
+        imgui.dummy(imgui.ImVec2(W, H))
+        imgui.text_colored(imgui.ImVec4(0.6, 0.6, 0.6, 1.0),
+                           "fill blue: true   ring green: believed   blue arrows: this trial   width: sim transitions")
+        imgui.end()
+
+
 class Panel:
     def __init__(self, title, estimates=None):
         self.title, self.content, self.estimates = title, None, estimates
@@ -681,7 +851,7 @@ def main():
     aim(viewer, args.eye, args.lookat)
     est_win = Estimates(not args.no_estimator_plot)
     est_replay = replay_estimates(paths[0].parent, scenes) if frames is not None else {}
-    panel = Panel("Hook cell" + (" (replay)" if args.replay else " (live)"), est_win)
+    panel = Panel(("Clip cell" if args.part == "clip" else "Hook cell") + (" (replay)" if args.replay else " (live)"), est_win)
     viewer.register_ui_callback(panel.draw, position="free")
     viewer.register_ui_callback(est_win.draw, position="free")
     viewer.register_ui_callback(Legend(parts).draw, position="free")
@@ -695,6 +865,8 @@ def main():
         cone = None
     if args.mode_panel in ("route", "both"):
         mode_panels.append(Modes())
+    if args.mode_panel == "graph":
+        mode_panels.append(ConeGraph(args.mode_labels, args.mode_transitions, args.mode_frame_g, args.mode_radius, args.part))
     for mp in mode_panels:
         viewer.register_ui_callback(mp.draw, position="free")
     q = np.deg2rad(SEED_Q_DEG) if frames is None else frames[0][1]
@@ -750,11 +922,19 @@ def main():
             mp.set(np.r_[p, r], np.r_[pb, rb])
         if cone is not None and stream is not None:
             cone.decision = stream.modal
-        low, low_part = chain.clearance(q, T_fh, args.table_mm)
+        if args.part == "clip":   # the arm's links (the chain's hook model is not this part) and the clip's own mesh
+            Ts, _ = chain.links(q)
+            lows = [(float((chain.p[k] @ Ts[k][2, :3] + Ts[k][2, 3]).min()) * 1e3 - args.table_mm, f"A{k + 1}") for k in range(7)]
+            Tc = T_flange @ T_fh
+            lows.append((float((parts.peg_v[::25] @ Tc[2, :3] + Tc[2, 3]).min()) * 1e3 - args.table_mm, "clip"))
+            low, low_part = min(lows)
+        else:
+            low, low_part = chain.clearance(q, T_fh, args.table_mm)
+        pn, hn = ("clip", "rail") if args.part == "clip" else ("hook", "eyelet")
         panel.content = (mode, status, text[:150],
-                         f"hook in real eyelet   {p[0]:+6.1f} {p[1]:+6.1f} {p[2]:+6.1f} mm   {r[0]:+6.1f} {r[1]:+6.1f} {r[2]:+6.1f} deg   (blue)",
-                         f"hook in estimated     {pb[0]:+6.1f} {pb[1]:+6.1f} {pb[2]:+6.1f} mm   {rb[0]:+6.1f} {rb[1]:+6.1f} {rb[2]:+6.1f} deg   (green: the policy's view)",
-                         f"eyelet estimate off   {np.linalg.norm(E[:3, 3]) * 1e3:5.1f} mm  "
+                         f"{pn} in real {hn}   {p[0]:+6.1f} {p[1]:+6.1f} {p[2]:+6.1f} mm   {r[0]:+6.1f} {r[1]:+6.1f} {r[2]:+6.1f} deg   (blue)",
+                         f"{pn} in estimated     {pb[0]:+6.1f} {pb[1]:+6.1f} {pb[2]:+6.1f} mm   {rb[0]:+6.1f} {rb[1]:+6.1f} {rb[2]:+6.1f} deg   (green: the estimate's view)",
+                         f"{hn} estimate off   {np.linalg.norm(E[:3, 3]) * 1e3:5.1f} mm  "
                          f"{np.degrees(Rotation.from_matrix(E[:3, :3]).magnitude()):5.1f} deg",
                          f"lowest point          {low_part} {low:5.0f} mm above the table",
                          "A1..A7 deg            " + " ".join(f"{v:+6.1f}" for v in np.degrees(q)))
@@ -775,7 +955,7 @@ def main():
         from PIL import Image
 
         os.makedirs(os.path.dirname(os.path.abspath(args.screenshot)), exist_ok=True)
-        Image.fromarray(viewer.get_frame(render_ui=not args.headless).numpy()).save(args.screenshot)
+        Image.fromarray(viewer.get_frame(render_ui=args.screenshot_ui or not args.headless).numpy()).save(args.screenshot)
         print(f"[view] wrote {args.screenshot}", flush=True)
     viewer.close()
 
