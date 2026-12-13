@@ -20,7 +20,6 @@ or right, thread from the front or from behind, back out first) fail it.
 
 import argparse
 import json
-import multiprocessing as mp
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,8 +65,7 @@ def paths_stage(args):
     print(f"{len(idx)} starts among {len(poses):,} connected field nodes ({time.time() - t0:.0f} s)", flush=True)
     opts = SimpleNamespace(check_step=args.check_step, shortcut_tol_mm=args.shortcut_tol_mm)
     t0 = time.time()
-    with mp.get_context("fork").Pool(args.workers, initializer=vg._init) as pool:
-        res = pool.map(vg.solve, [(k, poses[i], opts) for k, i in enumerate(idx)], chunksize=4)
+    res = vg.pool_map(vg.solve, [(k, poses[i], opts) for k, i in enumerate(idx)], args.workers, chunksize=4)
     ok = [r[1] is not None and r[0]["status"] == "valid" for r in res]
     status = [r[0]["status"] for r in res]
     print(f"trajectories ({time.time() - t0:.0f} s): " + ", ".join(f"{s}: {status.count(s)}" for s in set(status)),
@@ -122,10 +120,11 @@ def ladder_task(job):
     for e, (a, b) in enumerate(pairs):
         A, B = resample(paths[a], n), resample(paths[b], n)
         match = dtw(A, B)
+        rungs = [(i, j) for i, j in match if np.abs((A[i] - B[j]) * SCALE).max() >= 1e-6]
         worst = np.inf
-        for i, j in match:
-            if np.abs((A[i] - B[j]) * SCALE).max() < 1e-6:
-                continue
+        if vg._geo is not None and rungs:  # every rung in one GPU batch
+            worst = float(vg.segments_min(A[[i for i, _ in rungs]], B[[j for _, j in rungs]], step).min())
+        for i, j in rungs if vg._geo is None else []:
             worst = min(worst, vg.segment_min(A[i], B[j], step, floor=0.0))
             if worst < 0:
                 break
@@ -147,8 +146,8 @@ def routes_stage(args):
         worst, dist = np.load(cache)["worst"], np.load(cache)["dist"]
     else:
         chunks = np.array_split(np.arange(len(pairs)), args.workers * 8)
-        with mp.get_context("fork").Pool(args.workers, initializer=vg._init) as pool:
-            res = np.vstack(pool.map(ladder_task, [(pairs[c], paths, args.rungs, args.check_step) for c in chunks]))
+        res = np.vstack(vg.pool_map(ladder_task, [(pairs[c], paths, args.rungs, args.check_step) for c in chunks],
+                                    args.workers))
         worst, dist = res[:, 0], res[:, 1]
     same = worst >= 0
     print(f"{len(pairs):,} neighbouring start pairs; {same.mean():.0%} have trajectories that slide into each other "
@@ -380,7 +379,10 @@ def main():
     parser.add_argument("--frames", type=int, default=10, help="plot: frames per film strip")
     parser.add_argument("--workers", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--warp", action="store_true", help="exact mesh separation on the GPU (validate_goal_field.use_warp)")
     args = parser.parse_args()
+    if args.warp and args.stage in ("paths", "routes"):
+        vg.use_warp()
     {"paths": paths_stage, "routes": routes_stage, "plot": plot_stage, "cells": cells_stage}[args.stage](args)
 
 

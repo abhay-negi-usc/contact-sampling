@@ -17,7 +17,12 @@ the separation level at which it first joins the goal's component. move() comes 
 search back from the goal over steps that do not lower V. Values are node-based, so a path between
 nodes is only as clear as a dense check says; extracted paths are always re-checked.
 
-    conda run -n mujoco_env python scripts/goal_field.py FIELD_DIR    # writes FIELD_DIR/goal_field.npz
+Pockets are the free nodes left unconnected (V = -1), grouped into components by the same 12 moves; each is
+listed with where it sits and what walls it in: the tube's edge (a way out may run outside the field) or the
+eyelet. route_pockets.py routes them and compact_goal_field.py folds the routes in.
+
+    conda run -n mujoco_env python scripts/goal_field.py FIELD_DIR
+        # writes FIELD_DIR/goal_field.npz, goal_field_pockets.npz (coords, comp, sep mm) and goal_field_pockets.json
 """
 
 import argparse
@@ -320,6 +325,58 @@ def build_index(field_dir):
                 prefix=prefix, offset=offset, sep=np.concatenate(seps))
 
 
+def write_pockets(field_dir, arrays, V, index):
+    """Components of the unconnected free nodes (V = -1), with their walls: steps leaving the tube or into the eyelet."""
+    from build_separation_field import in_tube, reference_path
+
+    meta = json.loads((field_dir / "meta.json").read_text())
+    ids = np.flatnonzero(V < 0)
+    coords = np.empty((len(ids), 6), np.int64)
+    for k, i in enumerate(ids):
+        node_coords(i, coords[k], arrays["block_coords"], arrays["words"], arrays["prefix"], arrays["offset"])
+    slot = {int(i): k for k, i in enumerate(ids)}
+    comp = np.full(len(ids), -1, np.int64)
+    walls = []  # neighbour coordinates that are not free nodes
+    n_comp = 0
+    for s in range(len(ids)):
+        if comp[s] >= 0:
+            continue
+        comp[s], queue = n_comp, [s]
+        for u in queue:
+            for st in STEPS:
+                c = coords[u] + st
+                v = node_id(c, *index)
+                if v < 0:
+                    walls.append((n_comp, *c))
+                elif comp[slot[int(v)]] < 0:
+                    comp[slot[int(v)]] = n_comp
+                    queue.append(slot[int(v)])
+        n_comp += 1
+    walls = np.array(walls, np.int64).reshape(-1, 7)
+    spacing = meta["spacing"]
+    half = np.array([meta["tube_mm"]] * 3 + [meta["tube_deg"]] * 3)
+    path = reference_path(Path(meta["reference"]), spacing=spacing / 4)
+    tube = in_tube(walls[:, 1:] * spacing, path, half) if len(walls) else np.zeros(0, bool)
+    sep = arrays["sep"][ids] * UNIT_MM
+    # pockets numbered by size, largest first
+    sizes = np.bincount(comp, minlength=n_comp)
+    rank = np.empty(n_comp, np.int64)
+    rank[np.argsort(-sizes, kind="stable")] = np.arange(n_comp)
+    comp, wall_comp = rank[comp], rank[walls[:, 0]]
+    info = []
+    for p in range(n_comp):
+        m = comp == p
+        info.append({"pocket": p, "nodes": int(m.sum()), "max_sep": round(float(sep[m].max()), 2),
+                     "median_sep": round(float(np.median(sep[m])), 2),
+                     "tube_edge_faces": int(np.sum((wall_comp == p) & ~tube)),
+                     "eyelet_faces": int(np.sum((wall_comp == p) & tube)),
+                     "centre": coords[m].mean(0).round(1).tolist(), "lo": coords[m].min(0).tolist(),
+                     "hi": coords[m].max(0).tolist(), "seed_id": int(ids[m][np.argmax(sep[m])])})
+    np.savez(field_dir / "goal_field_pockets.npz", coords=coords, comp=comp, sep=sep)
+    (field_dir / "goal_field_pockets.json").write_text(json.dumps(info))
+    return info
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("field_dir", type=Path)
@@ -357,6 +414,10 @@ def main():
 
     field = GoalField(goal=goal, V=V, dist=dist, move=move, **arrays)
     field.save(out)
+    t3 = time.time()
+    pockets = write_pockets(args.field_dir, arrays, V, index)
+    print(f"{len(pockets)} pockets, {sum(p['nodes'] for p in pockets):,} nodes; largest "
+          + ", ".join(str(p["nodes"]) for p in pockets[:8]) + f" ({time.time() - t3:.0f} s)", flush=True)
     connected = V[V >= 0] * UNIT_MM
     summary = {"free_nodes": n, "connected_nodes": int(np.sum(V >= 0)), "pre_assembly": PRE_ASSEMBLY.tolist(),
                "value_mm_percentiles": dict(zip(["p1", "p10", "p50", "p90", "p99"],

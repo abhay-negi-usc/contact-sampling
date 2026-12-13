@@ -13,6 +13,7 @@ wrench direction turns along them) is split by one of the earlier techniques:
               (k = 1 when the first gap is the largest; at most one mode per --min-mode poses)
     pcca      PCCA+ memberships of the random walk on each piece, k the largest whose crispness reaches
               --crisp (else 1)
+    class     no split: each connected piece of a class is one mode (eyelet half x threading state)
     lump      PCCA+ on the formation modes (hook_contact_strata.py formations, --formations TAG): their
               sliding-edge counts form a small chain per class whose metastable sets are unions of
               formation modes; k the largest (up to all of them) whose crispness reaches --crisp, else the
@@ -140,7 +141,7 @@ def dense_dominant(C, k):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("experiment_dir", type=Path)
-    parser.add_argument("--method", choices=["spectral", "pcca", "lump"], required=True)
+    parser.add_argument("--method", choices=["class", "spectral", "pcca", "lump"], required=True)
     parser.add_argument("--formations", default="formations_sided1_coarse_normal_min100",
                         help="formation-mode tag: the microstates of lump, and the names of every method's modes")
     parser.add_argument("--wrench", action="store_true", help="weight sliding edges by wrench-direction change")
@@ -211,7 +212,9 @@ def main():
         for q in np.flatnonzero(np.bincount(comp) >= args.min_mode):
             sel = ids[comp == q]
             Wq = W[sel][:, sel]
-            if args.method == "spectral":
+            if args.method == "class":
+                lab, k, scan = np.zeros(len(sel), int), 1, ""
+            elif args.method == "spectral":
                 lab, k = spectral_split(Wq, args)
                 scan = ""
             else:

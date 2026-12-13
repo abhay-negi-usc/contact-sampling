@@ -69,10 +69,11 @@ class ValidationVideo:
             if info:
                 break
         result = {"success": bool(info["success"][0]), "out": bool(info["out"][0]),
-                  "stopped": bool(info["stopped"][0]), "steps": step,
+                  "joint": bool(info["joint"][0]), "stopped": bool(info["stopped"][0]), "steps": step,
                   "final_dist_mm": float(info["final_dist_mm"][0]), "final_link": float(info["final_link"][0]),
                   "return": float(info["return"][0])}
         outcome = ("ASSEMBLED" if result["success"] else "OUT OF BOUNDS" if result["out"]
+                   else "JOINT LIMIT" if result["joint"]
                    else "DECLARED DONE, NOT SEATED" if result["stopped"] else "TIMED OUT")
         frames += [self.frame(label, step, outcome)] * round(HOLD_END_S / DT)
         return frames, result

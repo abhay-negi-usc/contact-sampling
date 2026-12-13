@@ -323,11 +323,14 @@ def jacobian(prob, x, h=0.1):
     return r0, ((rp - rm) / (2 * h)).transpose(1, 2)
 
 
-def gauss_newton(prob, x, iters=20, lam=1e-2, tol=1e-5):
-    """Levenberg-Marquardt of every particle at once on the whitened squared residuals, clamped to the prior box.
-    Returns (x, cost = sum r^2 (N,), J (N, k, 6))."""
+def gauss_newton(prob, x, iters=20, lam=1e-2, tol=1e-5, held=()):
+    """Levenberg-Marquardt of every particle at once on the whitened squared residuals, clamped to the prior box;
+    the coordinates held stay fixed (their Jacobian columns zeroed). Returns (x, cost = sum r^2 (N,), J (N, k, 6))."""
+    keep = torch.ones(6, device=x.device)
+    keep[list(held)] = 0
     lam = torch.full((len(x),), lam, device=x.device)
     r, J = jacobian(prob, x)
+    J = J * keep
     cost = (r.double() ** 2).sum(-1)
     active = torch.ones(len(x), dtype=torch.bool, device=x.device)
     for _ in range(iters):
@@ -348,7 +351,7 @@ def gauss_newton(prob, x, iters=20, lam=1e-2, tol=1e-5):
         if better.any():
             rb, Jb = jacobian(prob, x[better])
             r, J = r.clone(), J.clone()
-            r[better], J[better] = rb, Jb
+            r[better], J[better] = rb, Jb * keep
             cost = torch.where(better, ct, cost)
     return x, cost, J
 

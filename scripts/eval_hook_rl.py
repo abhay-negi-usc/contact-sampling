@@ -88,6 +88,48 @@ def make_eval_set(path, n, seed, bounds=E.GOAL_ERROR_BOUNDS):
 _ESTIMATOR = None  # built once before the workers fork, which then share its map
 
 
+class PathTracker:
+    """A model-based controller in place of the policy (--controller): pure pursuit of a hook path (k x 6: x, y, z mm,
+    rotation vector deg, eyelet frame; the reference assembly path, or a goal-field path planned from the believed
+    start) in the BELIEVED eyelet frame, as the robot would run it in its estimate; contact is left to the arm's
+    compliance (the weld). Each step: the nearest path pose at or ahead of the last one (mm + deg, within `window`
+    waypoints), the target the first one at least `look` mm-eq ahead of the hook, a step toward it scaled (direction
+    kept) to the per-axis limits. It declares done (stop actions) at the path's end once the hook (believed) is
+    within `tol` mm-eq of it, or has stalled within `stall_mm` of it for `stall` steps."""
+
+    def __init__(self, paths, max_delta, look=4.0, window=60, tol=1.0, stall_mm=4.0, stall=6):
+        self.P = [np.asarray(p, float) for p in paths]
+        self.R = [Rotation.from_rotvec(p[:, 3:], degrees=True).as_matrix() for p in self.P]
+        self.md, self.look, self.window, self.tol = np.asarray(max_delta, float), look, window, tol
+        self.stall_mm, self.stall = stall_mm, stall
+        n = len(self.P)
+        self.idx, self.still, self.last = np.zeros(n, int), np.zeros(n, int), np.full(n, np.inf)
+
+    def act(self, pos_b, rot_b):
+        """pos_b (n, 3) mm and rot_b (n, 3, 3): the hook in the believed eyelet frame. (actions (n, 6), declare (n,))"""
+        n = len(pos_b)
+        a, declare = np.zeros((n, 6)), np.zeros(n, bool)
+        for i in range(n):
+            P, R = self.P[i], self.R[i]
+            dist = (np.linalg.norm(P[:, :3] - pos_b[i], axis=1)
+                    + np.degrees(Rotation.from_matrix(np.einsum("kji,jl->kil", R, rot_b[i])).magnitude()))
+            j0 = self.idx[i]
+            j = j0 + int(np.argmin(dist[j0:j0 + self.window]))
+            self.idx[i] = j
+            ahead = np.flatnonzero(dist[j:] >= self.look)
+            t = len(P) - 1 if not len(ahead) else j + int(ahead[0])
+            d_end = dist[-1]
+            if t == len(P) - 1 and d_end < self.stall_mm:
+                self.still[i] = self.still[i] + 1 if d_end > self.last[i] - 0.1 else 0
+                declare[i] = d_end < self.tol or self.still[i] >= self.stall
+            self.last[i] = d_end
+            dp = P[t, :3] - pos_b[i]
+            dr = np.degrees(Rotation.from_matrix(R[t] @ rot_b[i].T).as_rotvec())
+            v = np.r_[dp, dr] / self.md
+            a[i] = v / max(1.0, np.abs(v).max())
+        return a, declare
+
+
 def run_batch(job):
     """Episodes of one worker: list of per-episode dicts, plus pose sequences for those with keep=True."""
     ckpt, n, seed, first_id, keep, env_kwargs, level, cases, online = job
@@ -114,6 +156,9 @@ def run_batch(job):
     obs = env.reset(level=level)
     if cases is not None:
         obs = np.stack([env.reset_to(i, *(c[i] for c in cases))[i] for i in range(n)])
+    tracker = None
+    if online.get("controller", "policy") != "policy":
+        tracker = PathTracker(online["paths"], env.max_delta, **online.get("tracker", {}))
     starts = env.poses()
     start_link = env.geo.features(starts[0], E.quat_to_mat(starts[1]))[1]
     active = np.ones(n, bool)
@@ -124,6 +169,14 @@ def run_batch(job):
     traj = [[np.concatenate([starts[0][i] * 1e-3, starts[1][i]])] for i in range(n)]
     belief = [[believed_pose(env, i)] for i in range(n)]
     path = [(starts[0], E.quat_to_mat(starts[1]))]  # the hook's poses while exploring, from the start
+    # 2026-12-09 sim-to-real stats: action sign flips, the hook's pose in the believed frame (as the robot's envelope
+    # guard sees it: x y z mm, rotation vector deg), steps outside the envelope (online["envelope"])
+    flips, nact = np.zeros(n), np.zeros(n)
+    prev_a = None
+    bmin, bmax = np.full((n, 6), np.inf), np.full((n, 6), -np.inf)
+    env_out = np.zeros(n)
+    envl = online.get("envelope")
+    envl = None if envl is None else (np.array(envl[0]), np.array(envl[1]))
     for step in range(max_steps):
         if explore_until and step == explore_until:
             for i in np.flatnonzero(active):
@@ -133,6 +186,11 @@ def run_batch(job):
             obs = env.observe()[0]
         if explore_until <= step < handover:
             a = retrace_action(env, path[2 * explore_until - 1 - step])
+        elif tracker is not None:
+            p_, q_, *_ = env.poses()
+            a6t, dec = tracker.act(np.einsum("nji,nj->ni", env.bel_rot, p_ - env.bel_pos),
+                                   np.einsum("nji,njk->nik", env.bel_rot, E.quat_to_mat(q_)))
+            a = np.c_[a6t, np.where(dec, 1.0, -1.0)] if env.stop_action else a6t
         else:
             pol = explorer if explorer is not None and step < explore_until else ac
             with torch.no_grad():
@@ -143,8 +201,20 @@ def run_batch(job):
                 a[:, 6] = -1.0
         if a.shape[1] == 6 and env.stop_action:  # exploring or retracing declares nothing
             a = np.concatenate([a, -np.ones((n, 1))], axis=1)
+        a6 = np.clip(a[:, :6], -1, 1)
+        if prev_a is not None:
+            flips[active] += np.mean(np.sign(a6[active]) * np.sign(prev_a[active]) < 0, axis=1)
+            nact[active] += 1
+        prev_a = a6.copy()
         obs, rew, done, timeout, info = env.step(a)
         pos, quat, *_ = env.poses()
+        rel_p = np.einsum("nji,nj->ni", env.bel_rot, pos - env.bel_pos)
+        rel_r = Rotation.from_matrix(np.einsum("nji,njk->nik", env.bel_rot, E.quat_to_mat(quat))).as_rotvec(degrees=True)
+        bp = np.c_[rel_p, rel_r]
+        bmin[active] = np.minimum(bmin[active], bp[active])
+        bmax[active] = np.maximum(bmax[active], bp[active])
+        if envl is not None:
+            env_out[active] += np.any((bp[active] < envl[0]) | (bp[active] > envl[1]), axis=1)
         if step < explore_until:
             path.append((pos, E.quat_to_mat(quat)))
         link_now = env.geo.features(pos, E.quat_to_mat(quat))[1]
@@ -167,7 +237,7 @@ def run_batch(job):
             active[i] = False
             err = info["goal_err"][k]
             rec = {"episode": first_id + i, "success": bool(info["success"][k]), "out": bool(info["out"][k]),
-                   "length": int(info["length"][k]), "return": float(info["return"][k]),
+                   "joint": bool(info["joint"][k]), "length": int(info["length"][k]), "return": float(info["return"][k]),
                    "final_kp_mm": float(info["final_kp_mm"][k]), "final_link": float(info["final_link"][k]),
                    "final_seat_mm": float(info["final_seat_mm"][k]),
                    "start_x": starts[0][i, 0], "start_y": starts[0][i, 1], "start_z": starts[0][i, 2],
@@ -178,7 +248,10 @@ def run_batch(job):
                    **{f"err0_{d}": float(v) for d, v in zip(("x", "y", "z", "rx", "ry", "rz"), info["goal_err0"][k])},
                    "est_count": int(info["est_count"][k]), "est_time_s": float(info["est_time_s"][k]),
                    "contact_samples": len(env.rec_pose[i]),
-                   "stopped": bool(info["stopped"][k]) if env.stop_action else None, "seated": bool(info["seated"][k])}
+                   "stopped": bool(info["stopped"][k]) if env.stop_action else None, "seated": bool(info["seated"][k]),
+                   "flip_rate": float(flips[i] / max(nact[i], 1)), "env_out_steps": int(env_out[i]),
+                   **{f"bel_min_{d}": float(v) for d, v in zip(("x", "y", "z", "rx", "ry", "rz"), bmin[i])},
+                   **{f"bel_max_{d}": float(v) for d, v in zip(("x", "y", "z", "rx", "ry", "rz"), bmax[i])}}
             if rec["success"]:
                 p, q = E.pull_test(env.m, env.d[i], env.hook_body)
                 link = env.geo.features(p[None] * 1e3, E.quat_to_mat(q[None]))[1][0]
@@ -214,6 +287,8 @@ def outcome(rec):
         return "assembled" if rec["pull_ok"] else "assembled, fails pull test"
     if rec["out"]:
         return "out of bounds"
+    if rec.get("joint"):
+        return "joint limit"
     if rec["stopped"] is not None and rec["seated"]:
         where = "seated"
     elif rec["final_link"] < -0.5:
@@ -284,6 +359,30 @@ def main():
                         "before the assembly policy takes over")
     parser.add_argument("--no-declare-exploring", action="store_true",
                         help="no declaration of completion during the --explore-steps of exploration noise")
+    parser.add_argument("--plain", action="store_true", help="drop the checkpoint's dynamics randomization, offset "
+                        "bank and action-rate cost (the original training conditions)")
+    parser.add_argument("--dyn-friction", type=float, nargs=2, default=None)
+    parser.add_argument("--dyn-weld-tc", type=float, nargs=2, default=None)
+    parser.add_argument("--dyn-torquescale", type=float, nargs=2, default=None)
+    parser.add_argument("--offset-bank", type=Path, default=None)
+    parser.add_argument("--envelope", type=Path, default=None, help="policy_envelope.json: count steps outside "
+                        "lo - margin .. hi + margin")
+    parser.add_argument("--controller", choices=["policy", "reference", "field"], default="policy",
+                        help="reference / field: a model-based controller in place of the policy (PathTracker): pure "
+                        "pursuit of the reference path (--ref-npz) or of each case's goal-field path "
+                        "(--paths, plan_field_paths.py), in the believed frame")
+    parser.add_argument("--ref-npz", type=Path, help="a deployed policy npz (ref_pos_mm, ref_quat_wxyz): the reference path")
+    parser.add_argument("--paths", type=Path, help="--controller field: plan_field_paths.py's output for --eval-set")
+    parser.add_argument("--look-mm", type=float, default=4.0, help="the tracker's lookahead, mm + deg")
+    parser.add_argument("--error-scale", type=float, default=1.0, help="scale the eval set's belief errors")
+    parser.add_argument("--holder", action="store_true", help="the KUKA cell's collar and adapter on the hook, if "
+                                                              "the policy was trained without (hook_rl_arm)")
+    parser.add_argument("--holder-adapter-mm", type=float, help="with --holder: the adapter's reach below the flange")
+    parser.add_argument("--arm", action="store_true", help="the KUKA cell's joint limits, if the policy was trained "
+                                                           "without (hook_rl_arm)")
+    parser.add_argument("--joint-margin", type=float, default=2.0, help="with --arm: deg inside the mechanical limits")
+    parser.add_argument("--no-cell", action="store_true", help="without the holder and the arm, if the policy was "
+                                                               "trained with them")
     parser.add_argument("--wrench-bias", type=float, nargs="+", metavar="N_NM",
                         help="wrist sensor offset bound per axis: force and torque, or six values (default: as "
                         "trained)")
@@ -296,6 +395,15 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     _, env_kwargs = load_policy(args.checkpoint)
+    if args.plain:  # the original conditions: no dynamics randomization, offsets or action-rate cost
+        for key in ("dyn_rand", "offset_bank", "action_rate_cost"):
+            env_kwargs.pop(key, None)
+    dyn = {k: v for k, v in (("friction", args.dyn_friction), ("weld_tc", args.dyn_weld_tc),
+                             ("torquescale", args.dyn_torquescale)) if v}
+    if dyn:
+        env_kwargs["dyn_rand"] = dyn
+    if args.offset_bank:
+        env_kwargs["offset_bank"] = str(args.offset_bank)
     for key in ("task", "success", "max_steps"):
         if getattr(args, key) is not None:
             env_kwargs[key] = getattr(args, key)
@@ -307,6 +415,14 @@ def main():
         env_kwargs["wrench_bias"] = args.wrench_bias
     if args.wrench_scale is not None:
         env_kwargs["wrench_scale"] = args.wrench_scale
+    if args.no_cell:
+        env_kwargs.pop("holder", None)
+        env_kwargs.pop("arm", None)
+    if args.holder:
+        import hook_rl_arm
+        env_kwargs["holder"] = hook_rl_arm.holder_in_hook(adapter_mm=args.holder_adapter_mm)
+    if args.arm:
+        env_kwargs["arm"] = {"margin_deg": args.joint_margin}
     env_kwargs.setdefault("task", "wide")
     level = E.n_levels(env_kwargs["task"]) - 1 if args.level is None else args.level
 
@@ -315,7 +431,7 @@ def main():
         make_eval_set(args.eval_set, args.make_eval_set, args.eval_set_seed)
     if args.eval_set:
         z = np.load(args.eval_set)
-        cases = [z["pos"], z["quat"], np.zeros_like(z["err"]) if args.no_error else z["err"]]
+        cases = [z["pos"], z["quat"], np.zeros_like(z["err"]) if args.no_error else z["err"] * args.error_scale]
         args.episodes = len(z["pos"])
         env_kwargs["task"] = "nominal"
     online = {"estimator": args.estimator, "map": str(args.map) if args.map else None,
@@ -326,6 +442,20 @@ def main():
               "no_declare_exploring": args.no_declare_exploring,
               "schedule": {"est_every": args.est_every, "est_min_samples": args.est_min_samples,
                            "est_new_samples": args.est_new_samples}}
+    online["controller"] = args.controller
+    if args.controller != "policy":
+        if args.controller == "reference":
+            r = np.load(args.ref_npz)
+            ref = np.c_[r["ref_pos_mm"], Rotation.from_quat(r["ref_quat_wxyz"], scalar_first=True).as_rotvec(degrees=True)]
+            all_paths = [ref] * args.episodes
+        else:
+            f = np.load(args.paths)
+            all_paths = [f["paths"][i, :f["lens"][i]] for i in range(len(f["lens"]))]
+        online["tracker"] = {"look": args.look_mm}
+    if args.envelope:
+        ej = json.loads(args.envelope.read_text())
+        online["envelope"] = [(np.array(ej["lo"]) - np.array(ej["margin"])).tolist(),
+                              (np.array(ej["hi"]) + np.array(ej["margin"])).tolist()]
     if args.estimator:
         from contact_estimators import ContactEstimator
         global _ESTIMATOR
@@ -340,8 +470,9 @@ def main():
             break
         keep = np.zeros(n, bool)
         keep[: max(0, min(n, args.save_trajectories - w * per))] = True
+        on = online if args.controller == "policy" else {**online, "paths": all_paths[sl]}
         jobs.append((str(args.checkpoint), n, args.seed + w, w * per, keep, env_kwargs, level,
-                     None if cases is None else [c[sl] for c in cases], online))
+                     None if cases is None else [c[sl] for c in cases], on))
     with mp.get_context("fork").Pool(len(jobs)) as pool:
         results = pool.map(run_batch, jobs)
     records = [r for rs, _ in results for r in rs][: args.episodes]
@@ -363,9 +494,13 @@ def main():
     summary = {"checkpoint": str(args.checkpoint), "env": {k: (v.tolist() if isinstance(v, np.ndarray) else v)
                                                           for k, v in env_kwargs.items()},
                "eval_set": str(args.eval_set) if args.eval_set else None, "no_error": args.no_error,
-               "online": online,
+               "online": {k: v for k, v in online.items() if k != "paths"}, "error_scale": args.error_scale,
                "level": level, "episodes": len(records),
                "success": float(np.mean([r["success"] for r in records])),
+               "flip_rate_mean": float(np.mean([r["flip_rate"] for r in records])),
+               "envelope_exit_share": float(np.mean([r["env_out_steps"] > 0 for r in records])),
+               "bel_min_rx_p5": float(np.percentile([r["bel_min_rx"] for r in records], 5)),
+               "bel_max_rz_p95": float(np.percentile([r["bel_max_rz"] for r in records], 95)),
                "assembled_and_pull_ok": n_ok / len(records), "assembled_and_pull_ok_ci95": wilson(n_ok, len(records)),
                "outcomes": dict(sorted(outcomes.items(), key=lambda kv: -kv[1])),
                "max_penetration_mm": np.percentile([r["max_penetration_mm"] for r in records], [50, 99, 100]).round(3).tolist(),

@@ -195,7 +195,9 @@ def hook_inertial():
     return mesh.mass, mesh.center_mass, full
 
 
-def build_rl_model(floor=True):
+def build_rl_model(floor=True, holder=None):
+    """holder: cylinders on the hook, [(name, end a, end b, radius)] in the hook frame (m; hook_rl_arm.holder_in_hook):
+    the KUKA cell's collar and adapter, colliding like the hook."""
     asset_dir = ASSET_DIR.resolve()
     s = f"{INCH} {INCH} {INCH}"
     meshes, geoms = [], {"hook": [], "eyelet": []}
@@ -205,6 +207,10 @@ def build_rl_model(floor=True):
             meshes.append(f'<mesh name="{part.stem}" file="convex/{name}/{part.name}" scale="{s}"/>')
             geoms[name].append(f'<geom class="collision" mesh="{part.stem}" '
                                f'rgba="{" ".join(f"{c:.3f}" for c in rgba)}"/>')
+    holder_geoms = "".join(
+        f'<geom name="holder_{name}" type="cylinder" fromto="{" ".join(f"{v:.9g}" for v in (*a, *b))}" size="{r:.9g}" '
+        f'group="{COLLISION_GROUP}" density="0" friction="{FRICTION} 0.005 0.0001" solref="{CONTACT_TC} 1" '
+        f'rgba="0.35 0.35 0.38 1"/>' for name, a, b, r in (holder or ()))
     mass, com, full = hook_inertial()
     floor_geom = (f'<geom name="floor" type="plane" pos="0 0 {FLOOR_Z * 1e-3}" size="0.3 0.3 0.01" '
                   f'rgba="0.8 0.8 0.8 1" friction="{FRICTION} 0.005 0.0001" solref="{CONTACT_TC} 1"/>'
@@ -249,6 +255,7 @@ def build_rl_model(floor=True):
         <geom name="hook" class="visual" mesh="hook" rgba="0.95 0.55 0.15 1"/>
         {"".join(geoms["hook"])}
       </frame>
+      {holder_geoms}
     </body>
   </worldbody>
   <equality>
@@ -354,14 +361,20 @@ class HookAssemblyBatch:
 
     stop_action (mode "assemble"): actions have a seventh value, the declaration of completion (FALSE_STOP_PENALTY
     comment); success is then a declaration while seated, not holding the region, and the observation layout
-    defaults to "stop". Six-value actions (an exploration policy's) declare nothing."""
+    defaults to "stop". Six-value actions (an exploration policy's) declare nothing.
+
+    The KUKA cell (hook_rl_arm): holder puts its collar and adapter on the hook (build_rl_model). arm (a dict of
+    hook_rl_arm.Arm's arguments) solves the robot's joints for every step's target pose, the true one, as the
+    robot's IK does; a target it cannot reach inside the joint limits less the margin ends the episode, a failure
+    penalised as out of bounds ("joint" in the info). Starts need joints too."""
 
     def __init__(self, n, seed=0, level=0, task_fraction=0.0, review=0.0, floor=True, max_steps=MAX_EPISODE_STEPS,
                  max_delta=MAX_DELTA, auto_reset=True, task="wide", goal_error=None, success="pose", record_every=0,
                  end_on_success=True, estimator=None, est_every=5, est_min_samples=200, est_new_samples=100,
                  mode="assemble", obs_layout=None, stop_action=False, error_scale=1.0, error_review=0.0,
                  wrench_noise=(0.0, 0.0), wrench_noise_random=False, wrench_bias=(0.0, 0.0), wrench_scale=0.0,
-                 wrench_obs="absolute", sensor_scale=1.0, sensor_review=0.0):
+                 wrench_obs="absolute", sensor_scale=1.0, sensor_review=0.0, holder=None, arm=None,
+                 dyn_rand=None, action_rate_cost=0.0, offset_bank=None):
         self.n, self.max_steps, self.auto_reset = n, max_steps, auto_reset
         self.max_delta = np.asarray(max_delta, dtype=np.float64)
         self.level, self.task_fraction, self.review = level, task_fraction, review
@@ -389,8 +402,13 @@ class HookAssemblyBatch:
         self.rec_pose, self.rec_wrench, self.rec_true = ([[] for _ in range(n)] for _ in range(3))
         _, pos, quat = load_trajectory(ASSET_DIR / GUIDE_CSVS[0])
         self.nominal_pos, self.nominal_rot = pos[0] * 1e3, Rotation.from_quat(quat[0], scalar_first=True)
-        self.m = build_rl_model(floor=floor)
+        self.m = build_rl_model(floor=floor, holder=holder)
         self.d = [mujoco.MjData(self.m) for _ in range(n)]
+        self.arm = None
+        if arm is not None:
+            from hook_rl_arm import Arm
+            self.arm = Arm(**{"seed": seed + 104729, **arm})  # its own stream: the starts drawn stay unchanged
+        self.q = np.full((n, 7), np.nan)  # the arm's joints (rad), with arm
         self.rng = np.random.default_rng(seed)
         self.wrench_noise = per_axis(wrench_noise)
         self.wrench_noise_random = wrench_noise_random
@@ -413,6 +431,28 @@ class HookAssemblyBatch:
         self.ep_return = np.zeros(n)
         self.start_level = np.zeros(n, np.int64)
         self.phi = np.zeros(n)
+        # 2026-12-09 sim-to-real (v7 hardware: the real hook tilts further in rx than the sim's, the policy flips
+        # between saturated actions, the iiwa's free-space force offset). All off by default.
+        # dyn_rand {"friction": [lo, hi], "weld_tc": [lo, hi] (s; the weld spring's time constant, larger = softer),
+        #           "torquescale": [lo, hi] (lower = softer in rotation)}: drawn per episode, set on the shared model
+        #           before each episode's physics steps.
+        self.dyn_rand = dict(dyn_rand or {})
+        self.fric_geoms = np.flatnonzero(np.isclose(self.m.geom_friction[:, 0], FRICTION))
+        self.ep_fric = np.full(n, FRICTION)
+        self.ep_tc = np.full(n, float(self.m.eq_solref[0, 0]))
+        self.ep_ts = np.full(n, float(self.m.eq_data[0, 10]))
+        self.dyn_rng = np.random.default_rng(seed + 15485863)  # its own stream: the starts drawn stay unchanged
+        # action_rate_cost: reward - cost * |a_t - a_(t-1)|^2 (bang-bang flipping between saturated actions)
+        self.action_rate_cost = float(action_rate_cost)
+        # offset_bank (npz from sim_local/hook_ens/make_offset_bank.py, key "corr"): a real free-space wrench offset
+        # series (hook frame, 10 ms samples, after the robot's gravity correction) per episode, added to the
+        # wrench the policy observes, 5 samples per policy step
+        self.bank = None
+        if offset_bank:
+            b = np.load(offset_bank)
+            self.bank = [b["corr"][b["episode"] == e].astype(np.float64) for e in np.unique(b["episode"])]
+        self.ep_ser = np.zeros(n, np.int64)
+        self.ep_off0 = np.zeros(n, np.int64)
 
     # ---------------------------------------------------------------- state access
     def poses(self):
@@ -570,6 +610,11 @@ class HookAssemblyBatch:
                     continue
                 if not lo <= self.guide.distance(pts, link)[0][0] <= hi:
                     continue
+            if self.arm is not None:
+                q = self.arm.solve(pos, rot.as_matrix())
+                if q is None:
+                    continue
+                self.q[i] = q
             self.start_level[i] = level
             return
         raise RuntimeError(f"no start found at level {level}")
@@ -585,6 +630,9 @@ class HookAssemblyBatch:
         self.set_belief(i, np.zeros(6) if err is None else np.asarray(err, dtype=np.float64))
         pos, rot = self.to_true(i, np.asarray(pos_mm, dtype=np.float64), Rotation.from_quat(quat, scalar_first=True))
         self.set_pose(i, pos, rot.as_quat(scalar_first=True))
+        if self.arm is not None:  # an unreachable start fails at its first step
+            q = self.arm.solve(pos, rot.as_matrix())
+            self.q[i] = np.nan if q is None else q
         self.start_level[i] = self.task_level
         self.begin_episodes([i])
         return self.observe()[0]
@@ -611,6 +659,17 @@ class HookAssemblyBatch:
                                                                              (len(idx), 6))
             if self.wrench_bias.any():
                 self.sensor_bias[idx] = scale * self.wrench_bias * self.noise_rng.uniform(-1.0, 1.0, (len(idx), 6))
+        if self.dyn_rand:
+            k = len(idx)
+            if "friction" in self.dyn_rand:
+                self.ep_fric[idx] = self.dyn_rng.uniform(*self.dyn_rand["friction"], k)
+            if "weld_tc" in self.dyn_rand:
+                self.ep_tc[idx] = self.dyn_rng.uniform(*self.dyn_rand["weld_tc"], k)
+            if "torquescale" in self.dyn_rand:
+                self.ep_ts[idx] = self.dyn_rng.uniform(*self.dyn_rand["torquescale"], k)
+        if self.bank is not None:
+            self.ep_ser[idx] = self.dyn_rng.integers(len(self.bank), size=len(idx))
+            self.ep_off0[idx] = [self.dyn_rng.integers(len(self.bank[j])) for j in self.ep_ser[idx]]
         pos, quat, *_ = self.poses()
         pts, link = self.geo.features(pos[idx], quat_to_mat(quat[idx]))
         self.phi[idx] = -self.guide.distance(pts, link)[0] / KP_SCALE_MM
@@ -639,6 +698,9 @@ class HookAssemblyBatch:
                                  np.einsum("nji,nj->ni", rot, wrench[:, 3:])], axis=1)  # hook frame
         if self.noisy_sensor:
             wrench = self.sensor_reading(wrench, slice(None))
+        if self.bank is not None:  # the real free-space offset at this step (10 ms samples, 50 ms policy steps)
+            wrench = wrench + np.array([self.bank[j][(o + 5 * t) % len(self.bank[j])]
+                                        for j, o, t in zip(self.ep_ser, self.ep_off0, self.steps)])
         wrench = wrench_features(wrench, self.wrench_obs)
         if self.obs_layout == "stop":
             obs = np.concatenate(pose + [wrench, self.prev_action] + privileged
@@ -666,14 +728,28 @@ class HookAssemblyBatch:
         turn = np.einsum("nij,nj->ni", self.bel_rot, np.deg2rad(delta[:, 3:]))
         tquat = (Rotation.from_rotvec(turn) * Rotation.from_quat(qpos[:, 3:], scalar_first=True)
                  ).as_quat(scalar_first=True)
+        joint = np.zeros(self.n, bool)  # the arm cannot reach the target within its joint limits
+        if self.arm is not None:
+            trot = quat_to_mat(tquat)
+            for i in range(self.n):
+                q = None if np.isnan(self.q[i, 0]) else self.arm.solve(tpos[i] * 1e3, trot[i], self.q[i])
+                if q is None:
+                    joint[i] = True
+                else:
+                    self.q[i] = q
         for i, d in enumerate(self.d):
             d.mocap_pos[0], d.mocap_quat[0] = tpos[i], tquat[i]
+            if self.dyn_rand:  # this episode's dynamics on the shared model
+                self.m.geom_friction[self.fric_geoms, 0] = self.ep_fric[i]
+                self.m.eq_solref[0, 0] = self.ep_tc[i]
+                self.m.eq_data[0, 10] = self.ep_ts[i]
             if not self.record_every:
                 mujoco.mj_step(self.m, d, nstep=SUBSTEPS)
                 continue
             for _ in range(SUBSTEPS // self.record_every):
                 mujoco.mj_step(self.m, d, nstep=self.record_every)
                 self.record(i)
+        rate = self.action_rate_cost * np.sum((action - self.prev_action) ** 2, 1) if self.action_rate_cost else 0.0
         self.prev_action = action
         self.steps += 1
         if self.estimator is not None and self.mode == "assemble" and self.est_online:
@@ -688,26 +764,28 @@ class HookAssemblyBatch:
         self.hold = np.where(in_goal, self.hold + 1, 0)
         success = self.hold >= HOLD_STEPS
         out = np.any((pos < BOUNDS_MM[:, 0]) | (pos > BOUNDS_MM[:, 1]), axis=1) | ~np.isfinite(pos).all(1)
+        fail = out | joint
         explore_gain = np.zeros(self.n)
         if self.mode == "assemble" and self.stop_action:  # judged when the policy declares done
-            success = stop & in_goal
+            success = stop & in_goal & ~joint
             reward = (phi - self.phi - STEP_COST - ACTION_COST * np.sum(action ** 2, 1) + SUCCESS_BONUS * success
-                      - FALSE_STOP_PENALTY * (stop & ~in_goal) - OUT_OF_BOUNDS_PENALTY * out)
-            terminal = stop | out
+                      - FALSE_STOP_PENALTY * (stop & ~in_goal) - OUT_OF_BOUNDS_PENALTY * fail - rate)
+            terminal = stop | fail
             timeout = ~terminal & (self.steps >= self.max_steps)
         elif self.mode == "assemble":
+            success &= ~joint
             reward = (phi - self.phi - STEP_COST - ACTION_COST * np.sum(action ** 2, 1)
-                      + SUCCESS_BONUS * success - OUT_OF_BOUNDS_PENALTY * out)
-            terminal = (success & self.end_on_success) | out
+                      + SUCCESS_BONUS * success - OUT_OF_BOUNDS_PENALTY * fail - rate)
+            terminal = (success & self.end_on_success) | fail
             timeout = ~terminal & (self.steps >= self.max_steps)
         else:  # exploration: at the time limit, estimate once; reward the reduction of the belief error
-            terminal = out | (self.steps >= self.max_steps)
+            terminal = fail | (self.steps >= self.max_steps)
             timeout = np.zeros(self.n, bool)
-            for i in np.flatnonzero(terminal & ~out):
+            for i in np.flatnonzero(terminal & ~fail):
                 self.estimate_now(i)
             explore_gain[terminal] = belief_error_mm(self.err0[terminal]) - belief_error_mm(self.err[terminal])
             reward = (EXPLORE_GAIN * explore_gain - STEP_COST - ACTION_COST * np.sum(action ** 2, 1)
-                      - OUT_OF_BOUNDS_PENALTY * out)
+                      - OUT_OF_BOUNDS_PENALTY * fail)
         self.phi = phi
         self.ep_return += reward
         done = terminal | timeout
@@ -716,6 +794,7 @@ class HookAssemblyBatch:
         if done.any():
             idx = np.flatnonzero(done)
             info = {"index": idx, "terminal_obs": obs[idx].copy(), "success": success[idx], "out": out[idx],
+                    "joint": joint[idx],
                     "timeout": timeout[idx], "length": self.steps[idx].copy(), "return": self.ep_return[idx].copy(),
                     "start_level": self.start_level[idx].copy(), "final_kp_mm": err[idx].mean(-1),
                     "final_link": link[idx], "final_dist_mm": dist[idx], "final_seat_mm": seat[idx],

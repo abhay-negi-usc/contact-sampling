@@ -70,7 +70,10 @@ def main():
     parser.add_argument("--check", type=int, default=2000)
     parser.add_argument("--check-pockets", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--warp", action="store_true", help="exact mesh separation on the GPU (validate_goal_field.use_warp)")
     args = parser.parse_args()
+    if args.warp:
+        vg.use_warp()
     out = args.out or args.field_dir / "goal_field_compact.npz"
     rng = np.random.default_rng(args.seed)
     report = {}

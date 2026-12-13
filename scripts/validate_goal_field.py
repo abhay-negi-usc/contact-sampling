@@ -17,6 +17,10 @@ Starts are drawn from the tube (a random reference-trajectory pose plus a unifor
 The predicted clearance is min(connection, V). A path is valid if its checked separation stays
 positive until the final lift, which ends in resting contact by design.
 
+With --warp (use_warp(); also used by route_pockets.py, compact_goal_field.py, hook_mode_graph.py and
+hook_assembly_routes.py) separations are the exact mesh distance on the GPU (hook_warp_contact.py) instead of
+the convex parts, checked in batches, and jobs run in this process (pool_map): CUDA does not survive fork.
+
 Writes results.csv, summary.json and validation.png to --out-dir, plus trajectory CSVs and videos
 for the first --examples valid starts.
 
@@ -50,6 +54,7 @@ LEVER_MM_PER_DEG = 30.0 * np.pi / 180  # arc length: 1 deg of rotation counts as
 
 _field = None  # loaded in the parent, shared with forked workers
 _sep = None
+_geo = None  # hook_warp_contact.WarpContact after use_warp()
 
 
 class SeparationProbe:
@@ -76,8 +81,27 @@ def densify(a, b, step, include_end=False):
     return a + s[:, None] * (b - a)
 
 
+def use_warp():
+    """Separations from now on: exact mesh distance on the GPU, one batch per segment or path."""
+    global _geo, _sep
+    from hook_warp_contact import WarpContact
+
+    _geo = WarpContact(verbose=False)
+    _sep = lambda feat: _geo.separation(np.atleast_2d(np.asarray(feat, float))).astype(float)
+
+
+def pool_map(fn, jobs, workers, chunksize=1, initializer=None):
+    """map over jobs: forked CPU workers, or in this process once the GPU is in use."""
+    if _geo is not None:
+        return [fn(j) for j in jobs]
+    with mp.get_context("fork").Pool(workers, initializer=initializer or _init) as pool:
+        return pool.map(fn, jobs, chunksize=chunksize)
+
+
 def segment_min(a, b, step, floor=-np.inf):
-    """Smallest separation along a -> b; stops early once below floor."""
+    """Smallest separation along a -> b; stops early once below floor (on the GPU: the whole segment at once)."""
+    if _geo is not None:
+        return float(_sep(densify(a, b, step, include_end=True)).min())
     worst = np.inf
     for p in densify(a, b, step, include_end=True):
         worst = min(worst, _sep(p)[0])
@@ -86,7 +110,18 @@ def segment_min(a, b, step, floor=-np.inf):
     return worst
 
 
+def segments_min(a, b, step):
+    """segment_min for many segments a[i] -> b[i] in one GPU batch."""
+    pts = [densify(p, q, step, include_end=True) for p, q in zip(a, b)]
+    if not pts:
+        return np.zeros(0)
+    s = _sep(np.vstack(pts))
+    return np.minimum.reduceat(s, np.r_[0, np.cumsum([len(p) for p in pts])[:-1]])
+
+
 def path_min(points, step):
+    if _geo is not None:
+        return float(segments_min(points[:-1], points[1:], step).min())
     return min(segment_min(a, b, step) for a, b in zip(points[:-1], points[1:]))
 
 
@@ -113,7 +148,14 @@ def solve(job):
     t0 = time.perf_counter()
     best, best_score = None, -np.inf
     base = np.floor(start).astype(np.int64)
-    for corner in base + CORNERS:
+    if _geo is not None:  # all 64 connections in one batch; the first best, as below
+        corners = [(c, v) for c in base + CORNERS if (v := _field.value_mm(c)) is not None]
+        if corners:
+            seg = segments_min(np.repeat(start[None], len(corners), 0), np.array([c for c, _ in corners], float),
+                               args.check_step)
+            scores = np.minimum([v for _, v in corners], seg)
+            best, best_score = corners[int(np.argmax(scores))][0], float(scores.max())
+    for corner in base + CORNERS if _geo is None else []:
         v = _field.value_mm(corner)
         if v is None or v <= best_score:
             continue
@@ -145,7 +187,8 @@ def solve(job):
 
 def _init():
     global _sep
-    _sep = SeparationProbe()
+    if _geo is None:
+        _sep = SeparationProbe()
 
 
 def write_trajectory(path, points, n=300):
@@ -180,8 +223,8 @@ def plot(results, out):
         for side in ("top", "right"):
             ax.spines[side].set_visible(False)
         ax.legend(frameon=False, fontsize=8, labelcolor="#52514e")
-    fig.suptitle(f"Goal-directed field from {len(results)} random starts (conservative separation, dense check)",
-                 color="#0b0b0b")
+    measure = "exact mesh separation" if _geo is not None else "conservative separation"
+    fig.suptitle(f"Goal-directed field from {len(results)} random starts ({measure}, dense check)", color="#0b0b0b")
     fig.tight_layout()
     fig.savefig(out, facecolor="#fcfcfb", dpi=110)
     plt.close(fig)
@@ -200,8 +243,11 @@ def main():
     parser.add_argument("--examples", type=int, default=4, help="valid starts rendered to video")
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--warp", action="store_true", help="exact mesh separation on the GPU (use_warp)")
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.warp:
+        use_warp()
 
     t0 = time.time()
     _field = GoalField.load(args.field_dir / "goal_field.npz")
@@ -216,8 +262,7 @@ def main():
             starts.append(cand)
 
     jobs = [(k, s, args) for k, s in enumerate(starts)]
-    with mp.get_context("fork").Pool(args.workers, initializer=_init) as pool:
-        out = pool.map(solve, jobs)
+    out = pool_map(solve, jobs, args.workers)
     results = [r for r, _ in out]
     keys = sorted({k for r in results for k in r}, key=lambda k: (k not in ("start", "status"), k))
     with open(args.out_dir / "results.csv", "w", newline="") as f:

@@ -16,6 +16,9 @@ reference trajectory.
             nodes widened by --margin, are refined to half spacing: the other 63 nodes
             cell + {0, 1/2}^6 of each
 
+With --warp, pass 1 runs on the GPU with the exact mesh separation of hook_warp_contact.py (within ~0.01 mm;
+beyond 11 mm a lower bound) in minutes, and pass 2 is skipped: the goal field reads only pass 1.
+
 Output in --out-dir (meta.json, summary.json and npz parts; rerunning resumes):
     coarse/part_*.npz   blocks: (n, 6) int32 block coordinates b; values: (n, 8, 8, 8, 8, 8, 8) int16,
                         separation at node (8 b + local index) * spacing, in 0.01 mm, or TUBE_OUT
@@ -63,6 +66,58 @@ def in_tube(feat, path, half):
     for p in near:
         mask |= np.all(np.abs(feat - p) <= half, axis=1)
     return mask
+
+
+def block_tube(block, path, half, spacing):
+    """in_tube for the nodes of one block, (B,)*6: the union of the near path poses' boxes, cut out as slices."""
+    lo0 = np.asarray(block) * B
+    near = path[np.all(np.abs(path - (lo0 + (B - 1) / 2) * spacing) <= half + (B - 1) * spacing / 2, axis=1)]
+    lo = np.clip(np.ceil((near - half) / spacing - 1e-9).astype(int) - lo0, 0, B)
+    hi = np.clip(np.floor((near + half) / spacing + 1e-9).astype(int) - lo0 + 1, 0, B)
+    mask = np.zeros((B,) * 6, bool)
+    for l, h in zip(lo, hi):
+        mask[tuple(slice(a, b) for a, b in zip(l, h))] = True
+    return mask
+
+
+def _tube_task(job):
+    blocks, path, half, spacing = job
+    return np.stack([np.packbits(block_tube(b, path, half, spacing)) for b in blocks])
+
+
+def warp_pass(todo, path, half, args, out):
+    """Pass 1 on the GPU: tube masks in CPU workers (forked before CUDA starts), separations batched on the GPU,
+    parts compressed and written in background threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    local = np.indices((B,) * 6).reshape(6, -1).T
+    chunks = [todo[i: i + args.blocks_per_task] for i in range(0, len(todo), args.blocks_per_task)]
+    t0, last, nodes = time.time(), 0.0, 0
+    with mp.get_context("fork").Pool(args.workers) as pool, ThreadPoolExecutor(8) as writer:
+        from hook_warp_contact import WarpContact
+
+        geo = WarpContact()
+        pending = []
+        jobs = [(c, path, half, args.spacing) for c in chunks]
+        for i, (blocks, bits) in enumerate(zip(chunks, pool.imap(_tube_task, jobs, chunksize=4)), 1):
+            mask = np.unpackbits(bits, axis=1, count=B**6).astype(bool)
+            k, j = np.nonzero(mask)
+            feat = ((np.asarray(blocks)[k] * B + local[j]) * args.spacing).astype(np.float64)
+            sep = geo.separation(feat)
+            values = np.full((len(blocks), B**6), TUBE_OUT, np.int16)
+            values[k, j] = np.clip(np.rint(sep / UNIT_MM), -32767, 32767).astype(np.int16)
+            pending.append(writer.submit(save_part, out / "coarse", blocks=np.asarray(blocks, np.int32),
+                                         values=values.reshape((len(blocks),) + (B,) * 6)))
+            nodes += len(k)
+            if time.time() - last > 60 or i == len(chunks):
+                last, el = time.time(), time.time() - t0
+                print(f"[{time.strftime('%H:%M:%S')}] warp pass 1: {i}/{len(chunks)} parts, {nodes:,} tube nodes, "
+                      f"{el / 60:.1f} min elapsed, ETA {el / i * (len(chunks) - i) / 60:.1f} min", flush=True)
+            while len(pending) > 32:  # the writers fall behind: wait, so finished values do not pile up in memory
+                pending.pop(0).result()
+        for f in pending:
+            f.result()
+    return time.time() - t0, len(todo), nodes
 
 
 class Evaluator:
@@ -259,6 +314,7 @@ def main():
                         help="wall-clock budget; work left over is picked up by rerunning")
     parser.add_argument("--test-near-t", type=float, help="only the blocks nearest the reference at this time")
     parser.add_argument("--test-blocks", type=int, default=8)
+    parser.add_argument("--warp", action="store_true", help="pass 1 on the GPU, exact mesh separation; no pass 2")
     args = parser.parse_args()
 
     out = args.out_dir
@@ -277,6 +333,9 @@ def main():
                 coordinates="x, y, z [mm], rotation vector rx, ry, rz [deg]: hook pose in the eyelet frame "
                             "(trajectory CSV convention, see hook_eyelet_model.py)",
                 separation="hook_eyelet_model.Separation (convex parts, libccd): conservative by <= ~0.5 mm")
+    if args.warp:
+        meta["separation"] = ("hook_warp_contact.WarpContact (exact mesh distance on the GPU, within ~0.01 mm; "
+                              "a lower bound beyond 11 mm; penetration depth saturates at ~2.5 mm)")
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
     print(f"{len(blocks)} blocks of {B}^6 nodes intersect the tube; {args.workers} workers", flush=True)
 
@@ -286,6 +345,13 @@ def main():
     todo = [b for b in blocks if tuple(b) not in done]
     summary = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "hours_budget": args.hours, "blocks": len(blocks),
                "pass1_blocks_done_before": len(blocks) - len(todo)}
+    if args.warp:
+        secs, n_done, nodes = warp_pass(todo, path, half, args, out)
+        summary.update(pass1_s=secs, pass1_blocks_done=n_done, coarse_nodes_written=nodes,
+                       finished=time.strftime("%Y-%m-%d %H:%M:%S"))
+        (out / "summary.json").write_text(json.dumps(summary, indent=2))
+        print(json.dumps(summary, indent=2), flush=True)
+        return
     with mp.get_context("fork").Pool(args.workers, initializer=_init_worker) as pool:
         jobs = [("coarse", (todo[i: i + args.blocks_per_task], path, half, args.spacing, out), deadline)
                 for i in range(0, len(todo), args.blocks_per_task)]

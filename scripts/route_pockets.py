@@ -23,7 +23,6 @@ pocket_routes.npz (each routed pocket's route as poses, start first).
 import argparse
 import heapq
 import json
-import multiprocessing as mp
 import time
 from pathlib import Path
 
@@ -132,7 +131,10 @@ def main():
     parser.add_argument("--shaft-z", type=float, default=15.0, help="hook centreline above this is the shaft [mm]")
     parser.add_argument("--workers", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--warp", action="store_true", help="exact mesh separation on the GPU (validate_goal_field.use_warp)")
     args = parser.parse_args()
+    if args.warp:
+        vg.use_warp()
     out = args.out_dir or args.graph.parent
     t_all = time.time()
 
@@ -158,8 +160,7 @@ def main():
     vg._init()
     jobs = [(np.array(info[p]["start"])[None], args.local_half, args.local, 5.0, 1.0, args.seed + p) for p in feasible]
     t0 = time.time()
-    with mp.get_context("fork").Pool(args.workers, initializer=_init_worker) as pool:
-        res = pool.map(sample_task, jobs)
+    res = vg.pool_map(sample_task, jobs, args.workers, initializer=_init_worker)
     starts = np.array([info[p]["start"] for p in feasible])
     new = np.vstack([starts] + [r[0] for r in res])
     new_sep = np.concatenate([vg._sep(starts)] + [r[1] for r in res])
@@ -171,8 +172,8 @@ def main():
     src = np.repeat(np.arange(base, len(poses)), args.k)
     pairs = np.unique(np.sort(np.column_stack([src, nbr[:, 1:].ravel()]), 1), axis=0)
     chunks = np.array_split(np.arange(len(pairs)), args.workers * 8)
-    with mp.get_context("fork").Pool(args.workers, initializer=_init_worker) as pool:
-        res = pool.map(edge_task, [(poses[pairs[c, 0]], poses[pairs[c, 1]], args.step) for c in chunks])
+    res = vg.pool_map(edge_task, [(poses[pairs[c, 0]], poses[pairs[c, 1]], args.step) for c in chunks], args.workers,
+                      initializer=_init_worker)
     c_new = np.concatenate(res)
     edges = np.vstack([edges, pairs[c_new >= 0]])
     clear = np.concatenate([clear, c_new[c_new >= 0]])
@@ -193,8 +194,7 @@ def main():
             path.append(parent[path[-1]])
         jobs.append((p, poses[path], max(0.0, min(best[i], seps[i]) - 0.1), args.step, float(best[i])))
     t0 = time.time()
-    with mp.get_context("fork").Pool(args.workers, initializer=_init_worker) as pool:
-        done = pool.map(finish_route, jobs)
+    done = vg.pool_map(finish_route, jobs, args.workers, initializer=_init_worker)
     routes = {}
     for p, full, entry in done:
         info[p].update(entry)

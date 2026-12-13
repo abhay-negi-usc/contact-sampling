@@ -208,6 +208,7 @@ def summarize(episodes, level, task_level):
     ep = {k: np.concatenate([e[k] for e in episodes]) for k in episodes[0] if k not in ("index", "terminal_obs")}
     out = {"episodes": int(len(ep["success"])), "success": float(ep["success"].mean()),
            "out_of_bounds": float(ep["out"].mean()), "timeout": float(ep["timeout"].mean()),
+           **({"joint_limit": float(ep["joint"].mean())} if "joint" in ep else {}),
            "ep_length": float(ep["length"].mean()), "ep_return": float(ep["return"].mean()),
            "final_dist_mm": float(np.median(ep["final_dist_mm"])), "final_link": float(np.median(ep["final_link"])),
            "belief_err_mm_start": float(np.linalg.norm(ep["goal_err0"][:, :2], axis=1).mean()),
@@ -357,6 +358,21 @@ def main():
     parser.add_argument("--wrench-scale", type=float, default=0.0, help="wrist sensor gain error bound per axis")
     parser.add_argument("--wrench-obs", choices=["absolute", "unit"], default="absolute",
                         help="the policy's view of the wrench (hook_rl_env.py)")
+    parser.add_argument("--dyn-friction", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+                        help="per-episode contact friction U(LO, HI) (default fixed %g)" % E.FRICTION)
+    parser.add_argument("--dyn-weld-tc", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+                        help="per-episode gripper weld time constant U(LO, HI) s (larger = more compliant; default 0.01)")
+    parser.add_argument("--dyn-torquescale", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+                        help="per-episode weld torquescale U(LO, HI) (lower = more rotational compliance; default 20)")
+    parser.add_argument("--action-rate-cost", type=float, default=0.0, help="reward - this x |a_t - a_t-1|^2")
+    parser.add_argument("--offset-bank", type=Path, default=None, help="real free-space wrench offsets added to the "
+                        "observed wrench (sim_local/hook_ens/make_offset_bank.py npz)")
+    parser.add_argument("--holder", action="store_true", help="the KUKA cell's collar and adapter on the hook (hook_rl_arm)")
+    parser.add_argument("--holder-adapter-mm", type=float, help="how far the adapter reaches below the flange face "
+                                                                "(default: down to the collar)")
+    parser.add_argument("--arm", action="store_true", help="the KUKA cell's joint limits: a target the arm cannot reach "
+                                                           "inside them ends the episode (hook_rl_arm)")
+    parser.add_argument("--joint-margin", type=float, default=2.0, help="with --arm: deg inside the mechanical limits")
     parser.add_argument("--video-every", type=int, default=50, help="iterations between validation videos (0: none)")
     parser.add_argument("--wandb-project", default="hook-eyelet-assembly")
     parser.add_argument("--wandb-entity", help="default: the logged-in account's default entity")
@@ -374,6 +390,19 @@ def main():
                   "stop_action": args.stop_action, "wrench_noise": args.wrench_noise,
                   "wrench_noise_random": args.wrench_noise_random, "wrench_bias": args.wrench_bias,
                   "wrench_scale": args.wrench_scale, "wrench_obs": args.wrench_obs}
+    dyn = {k: v for k, v in (("friction", args.dyn_friction), ("weld_tc", args.dyn_weld_tc),
+                             ("torquescale", args.dyn_torquescale)) if v}
+    if dyn:
+        env_kwargs["dyn_rand"] = dyn
+    if args.action_rate_cost:
+        env_kwargs["action_rate_cost"] = args.action_rate_cost
+    if args.offset_bank:
+        env_kwargs["offset_bank"] = str(args.offset_bank)
+    if args.holder:
+        import hook_rl_arm
+        env_kwargs["holder"] = hook_rl_arm.holder_in_hook(adapter_mm=args.holder_adapter_mm)
+    if args.arm:
+        env_kwargs["arm"] = {"margin_deg": args.joint_margin}
     online = {}
     if args.estimator:  # built here once: the forked workers share its map
         from contact_estimators import ContactEstimator
@@ -569,6 +598,7 @@ def main():
                 path = args.out_dir / "videos" / f"validation{'_' + name if name else ''}_it{it:05d}.mp4"
                 hook_rl_video.save(frames, path)
                 outcome = ("assembled" if result["success"] else "out of bounds" if result["out"]
+                           else "joint limit" if result.get("joint")
                            else "declared done, not seated" if result["stopped"] else "timed out")
                 media[f"val/video{'_' + name if name else ''}"] = wandb.Video(str(path), format="mp4", caption=(
                     f"iteration {it}, {row['steps'] / 1e6:.1f}M steps, level {row['level']}: {outcome} "
