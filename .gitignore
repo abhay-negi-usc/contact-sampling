@@ -4,3 +4,11 @@ __pycache__/
 outputs/
 # regenerated from the meshes on first use (hook_linking.py)
 assets/hook/centrelines.npz
+# editor / hand-made backups and stray outputs (2026-12-12)
+*.bak
+*.bak[0-9]*
+*.bak_*
+imgui.ini
+scripts/None
+scripts/force_rows.npy
+scripts/vizcheck.png

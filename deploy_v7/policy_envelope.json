@@ -1,0 +1,35 @@
+{
+ "lo": [
+  -49.75,
+  -14.09,
+  -11.05,
+  -35.0,
+  5.53,
+  -39.77
+ ],
+ "hi": [
+  4.17,
+  12.56,
+  33.34,
+  17.16,
+  94.77,
+  32.55
+ ],
+ "margin": [
+  5,
+  5,
+  5,
+  5,
+  5,
+  5
+ ],
+ "axes": [
+  "x",
+  "y",
+  "z",
+  "rx",
+  "ry",
+  "rz"
+ ],
+ "note": "policy_T15y_v7cell_it500 in sim (paper offsets, 23:39 calibration, HOOK_LOW): the hook's pose in the belief frame at each policy step, 0.5-99.5 percentiles over 31981 steps of 1994 episodes; units mm / rotation-vector deg; 2026-12-09 19:50: lo rx -24.72 -> -35.0 (allowed -40 with the margin): real successful trials reached rx -33..-37 before the guard existed"
+}

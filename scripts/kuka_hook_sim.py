@@ -133,8 +133,14 @@ def vec(v):
     return " ".join(f"{x:.9g}" for x in v)
 
 
-def build_kuka_model(cell=CELL):
-    """(MjModel, T_base_eyelet (true eyelet frame in the robot's base, m), T_flange_hook)."""
+def build_kuka_model(cell=CELL, compliance=None):
+    """(MjModel, T_base_eyelet (true eyelet frame in the robot's base, m), T_flange_hook).
+
+    compliance (None: the hook welded to the flange, as before): a compliant grasp, {"k_t": N/m, "k_r": N m/rad,
+    "pivot_flange_mm": (x, y, z) (default the gripper fingers' centre), "zeta": damping ratio (0.7)}: three slide
+    and three hinge joints (about the pivot, hook-frame axes) between the flange and the hook, sprung to the nominal
+    grasp; the hardware hook flexes in its gripper under contact load. A site "hook_nominal" on link7 marks the
+    undeflected (kinematic) hook frame, which is what the controller and the robot's own forward kinematics see."""
     root = ET.parse(IIWA_XML).getroot()
     compiler = root.find("compiler")
     meshdir = IIWA_XML.parent / compiler.attrib.pop("meshdir")
@@ -170,6 +176,19 @@ def build_kuka_model(cell=CELL):
     hook = ET.SubElement(link7, "body", name="hook", pos=vec(T_link7_hook[:3, 3]), quat=vec(wxyz(T_link7_hook[:3, :3])))
     mass, com, full = E.hook_inertial()
     ET.SubElement(hook, "inertial", pos=vec(com), mass=f"{mass:.6g}", fullinertia=vec(full))
+    if compliance:
+        ET.SubElement(link7, "site", name="hook_nominal", pos=vec(T_link7_hook[:3, 3]),
+                      quat=vec(wxyz(T_link7_hook[:3, :3])), size="0.002", rgba="0 1 0 1", group="4")
+        piv_f = np.asarray(compliance.get("pivot_flange_mm", (-16.0, -17.5, 108.3)), dtype=np.float64) * 1e-3
+        piv = (inv_tf(T_flange_hook) @ np.r_[piv_f, 1.0])[:3]                    # pivot in the hook frame
+        kt, kr, zeta = float(compliance["k_t"]), float(compliance["k_r"]), float(compliance.get("zeta", 0.7))
+        i_piv = float(np.mean(full[:3])) + mass * float(np.sum((np.asarray(com) - piv) ** 2))
+        for ax, a in zip("xyz", np.eye(3)):
+            ET.SubElement(hook, "joint", name=f"grasp_t{ax}", type="slide", axis=vec(a), stiffness=f"{kt:.6g}",
+                          damping=f"{2 * zeta * np.sqrt(kt * mass):.6g}", armature="1e-4")
+        for ax, a in zip("xyz", np.eye(3)):
+            ET.SubElement(hook, "joint", name=f"grasp_r{ax}", type="hinge", pos=vec(piv), axis=vec(a),
+                          stiffness=f"{kr:.6g}", damping=f"{2 * zeta * np.sqrt(kr * i_piv):.6g}", armature="1e-6")
     ET.SubElement(hook, "site", name="hook", size="0.002", rgba="1 0 0 1", group="4")
     frame = ET.SubElement(hook, "frame", quat=yaw_quat(HOOK_YAW_DEG))
     ET.SubElement(frame, "geom", {"class": "part_visual", "name": "hook", "mesh": "hook", "rgba": "0.95 0.55 0.15 1"})
@@ -210,30 +229,32 @@ class KukaCell:
 
     def __init__(self, impedance="HOOK_LOW", wrench="joint_torque", wrench_noise=(0.0, 0.0), seed=0,
                  max_delta=E.MAX_DELTA, setpoint="measured", max_dev=None, feedforward=True, tcp="hook",
-                 chunk_s=0.6, settle_s=0.4, cell=CELL):
+                 chunk_s=0.6, settle_s=0.4, cell=CELL, compliance=None):
         self.setpoint, self.feedforward = setpoint, feedforward
         self.chunk_ticks, self.settle_ticks = round(chunk_s / CONTROL_DT), round(settle_s / CONTROL_DT)
         self.max_dev = None if max_dev is None else np.asarray(max_dev, dtype=np.float64)
-        self.m, self.T_base_eyelet, self.T_flange_hook = build_kuka_model(cell)
+        self.m, self.T_base_eyelet, self.T_flange_hook = build_kuka_model(cell, compliance)
+        self.compliance = compliance
         self.d = mujoco.MjData(self.m)
         self.T_hook_flange = inv_tf(self.T_flange_hook)
         self.flange = self.m.site("flange").id
-        self.tcp = self.m.site(tcp).id
+        # with a compliant grasp the controller works on the undeflected hook frame (the robot cannot see the flex)
+        self.tcp = self.m.site("hook_nominal" if (compliance and tcp == "hook") else tcp).id
         self.T_hook_tcp = np.eye(4) if tcp == "hook" else self.T_hook_flange
         self.T_tcp_hook = inv_tf(self.T_hook_tcp)
         self.hook_body = self.m.body("hook").id
         self.robot_bodies = {self.m.body(f"link{k}").id for k in range(1, 8)} | {self.hook_body}
         self.fixture_body = self.m.body("eyelet_fixture").id
         self.ctrl_lo, self.ctrl_hi = self.m.actuator_ctrlrange.T
-        self.q_lo, self.q_hi = self.m.jnt_range.T
+        self.q_lo, self.q_hi = self.m.jnt_range[:7].T
         self.K = np.asarray(IMPEDANCE[impedance], dtype=np.float64)
         self.wrench_source, self.wrench_noise = wrench, np.repeat(np.asarray(wrench_noise, dtype=np.float64), 3)
         self.wrench_obs = "absolute"  # the policy's view of the wrench (hook_rl_env wrench_features), as trained
         self.rng = np.random.default_rng(seed)
         self.max_delta = np.asarray(max_delta, dtype=np.float64)
         self.geo = E.Geometry()
-        self.jacp, self.jacr = np.zeros((3, 7)), np.zeros((3, 7))
-        self.M = np.zeros((7, 7))
+        self.jacp, self.jacr = np.zeros((3, self.m.nv)), np.zeros((3, self.m.nv))
+        self.M = np.zeros((self.m.nv, self.m.nv))
         self.q_ref = self.ik(self.T_base_eyelet @ self.T_hook_flange,
                              np.array([0.235, 0.716, -0.307, -1.831, 0.335, 0.646, -0.270]))  # Menagerie "home"
         self.q_post = self.q_ref.copy()
@@ -249,7 +270,7 @@ class KukaCell:
         """(6, 7) Jacobian of a site: linear velocity of its point, angular velocity (base frame)."""
         d = self.d if d is None else d
         mujoco.mj_jacSite(self.m, d, self.jacp, self.jacr, site)
-        return np.vstack([self.jacp, self.jacr])
+        return np.vstack([self.jacp[:, :7], self.jacr[:, :7]])
 
     def flange_tf(self, d=None):
         return self.site_tf(self.flange, d)
@@ -278,7 +299,7 @@ class KukaCell:
         d = mujoco.MjData(self.m)
         q = q_seed.copy()
         for _ in range(iters):
-            d.qpos[:] = q
+            d.qpos[:7] = q
             mujoco.mj_kinematics(self.m, d)
             mujoco.mj_comPos(self.m, d)
             T = self.flange_tf(d)
@@ -301,19 +322,20 @@ class KukaCell:
         T = self.site_tf(self.tcp)
         J = self.site_jac(self.tcp)
         mujoco.mj_fullM(self.m, self.M, d.qM)
-        Minv = np.linalg.inv(self.M)
+        Minv = np.linalg.inv(self.M[:7, :7])
         Lam = np.linalg.inv(J @ Minv @ J.T)
         e = np.concatenate([T_d[:3, 3] - T[:3, 3], Rotation.from_matrix(T_d[:3, :3] @ T[:3, :3].T).as_rotvec()])
         w, V = np.linalg.eigh(Lam)  # factorization damping: D = zeta (Lam^1/2 K^1/2 + K^1/2 Lam^1/2)
         L = (V * np.sqrt(np.maximum(w, 0.0))) @ V.T
         Ks = np.diag(np.sqrt(self.K))
         D = DAMPING_RATIO * (L @ Ks + Ks @ L)
-        F = self.K * e + D @ (v_d - J @ d.qvel)
+        qd = d.qvel[:7]
+        F = self.K * e + D @ (v_d - J @ qd)
         Jbar = Minv @ J.T @ Lam
-        q = d.qpos
+        q = d.qpos[:7]
         away = (np.maximum(0.0, LIMIT_ZONE - (q - self.q_lo)) - np.maximum(0.0, LIMIT_ZONE - (self.q_hi - q)))
-        null = (np.eye(7) - J.T @ Jbar.T) @ (NULL_KP * (self.q_post - q) - NULL_KD * d.qvel + LIMIT_K * away)
-        return np.clip(J.T @ F + d.qfrc_bias + null, self.ctrl_lo, self.ctrl_hi)
+        null = (np.eye(7) - J.T @ Jbar.T) @ (NULL_KP * (self.q_post - q) - NULL_KD * qd + LIMIT_K * away)
+        return np.clip(J.T @ F + d.qfrc_bias[:7] + null, self.ctrl_lo, self.ctrl_hi)
 
     def clamp(self, T_d):
         """T_d held within max_dev (mm, deg) of the tcp's measured pose (Sunrise's max path deviation): (pose,
@@ -365,7 +387,7 @@ class KukaCell:
         """External wrench at the flange (base frame: force N, torque N m about the flange), as the iiwa estimates
         it: the contacts' joint torques tau_ext mapped back through the flange Jacobian, pinv(J^T) tau_ext. Also
         whether any robot link other than link7 and the hook touches something."""
-        d, f6, jac = self.d, np.zeros(6), np.zeros((3, 7))
+        d, f6, jac = self.d, np.zeros(6), np.zeros((3, self.m.nv))
         tau, link_contact = np.zeros(7), False
         for k in range(d.ncon):
             c = d.contact[k]
@@ -379,7 +401,7 @@ class KukaCell:
                 force = -force
             link_contact |= body not in (self.hook_body, self.m.body("link7").id)
             mujoco.mj_jac(self.m, d, jac, None, c.pos, body)
-            tau += jac.T @ force
+            tau += jac[:, :7].T @ force
         return np.linalg.pinv(self.jacobian().T) @ tau, link_contact
 
     def hook_wrench(self):
@@ -408,7 +430,7 @@ class KukaCell:
                              np.asarray(start_pos_mm) * 1e-3)
         q = self.ik(self.T_bel @ T_bel_hook @ self.T_hook_flange, self.q_ref)
         mujoco.mj_resetData(self.m, self.d)
-        self.d.qpos[:] = q
+        self.d.qpos[:7] = q
         mujoco.mj_forward(self.m, self.d)
         for k in range(self.d.ncon):  # the gripper and arm, not modelled in training, can meet the fixture
             c = self.d.contact[k]
@@ -455,7 +477,7 @@ class KukaCell:
         self.T_sp = self.run_chunk(T_from, T_target_hook @ self.T_hook_tcp)
         self.prev_action = np.zeros(6) if stop else a[:6]
         self.steps += 1
-        margin = np.minimum(self.d.qpos - self.q_lo, self.q_hi - self.d.qpos)
+        margin = np.minimum(self.d.qpos[:7] - self.q_lo, self.q_hi - self.d.qpos[:7])
         if margin.min() < LIMIT_FAULT:
             self.fault = f"joint limit A{int(np.argmin(margin)) + 1}"
         return stop

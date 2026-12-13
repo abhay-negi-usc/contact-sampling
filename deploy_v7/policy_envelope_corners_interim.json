@@ -1,0 +1,35 @@
+{
+ "lo": [
+  -49.75,
+  -16.31,
+  -15.67,
+  -35.0,
+  5.35,
+  -49.49
+ ],
+ "hi": [
+  6.51,
+  15.81,
+  33.34,
+  23.59,
+  96.26,
+  40.7
+ ],
+ "margin": [
+  5,
+  5,
+  5,
+  5,
+  5,
+  5
+ ],
+ "axes": [
+  "x",
+  "y",
+  "z",
+  "rx",
+  "ry",
+  "rz"
+ ],
+ "note": "policy_T15y_v7cell_it500: union of policy_envelope.json and the 0.5-99.5 percentiles over 652 policy steps of the range-bound corner runs ['R1_barrier_noenv'] (Newton cell, table barrier on, envelope guard off), 2026-12-12; margin as the original"
+}
