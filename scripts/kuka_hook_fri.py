@@ -270,7 +270,11 @@ class FriIO:
             why = "all seven joints read alike"
         elif np.any(q < self.q_lo) or np.any(q > self.q_hi):
             why = "a joint reads outside its limits"
-        elif np.max(np.abs(q - q_cmd)) > np.deg2rad(2.0):
+        elif np.max(np.abs(q - q_cmd)) > np.deg2rad(float(os.environ.get("FRI_CMD_GAP_DEG", 2.0))):
+            # FRI_CMD_GAP_DEG (2026-12-13, user-approved; default 2.0 as before): under the controller's Cartesian
+            # impedance a run stopped mid-move, or with the tool pressed on a part, leaves the arm at rest a few degrees
+            # off its set point in a joint (clip over LBRServer: 2.2-2.3 deg) while the readings are sound. The clip
+            # launcher's environment (sim_local/clip_fri/auto/run_env) sets 6.
             why = f"the measured joints are {np.degrees(np.max(np.abs(q - q_cmd))):.1f} deg off the commanded ones"
         if why is not None:
             self.arm.disconnect()
