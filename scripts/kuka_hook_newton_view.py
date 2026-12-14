@@ -355,6 +355,7 @@ class Stream:
         self.latest, self.sender, self.t_rx, self.arrivals = None, None, None, []
         self.est = self.tally = None
         self.modal = None  # the controller's last sim modal decision (kuka_hook_live docstring, modal)
+        self.trial, self.clock_off = None, 0.0  # the trial's clock (kuka_hook_live.LiveView.trial); sender - viewer clocks
 
     def poll(self):
         got = False
@@ -379,6 +380,10 @@ class Stream:
                 self.tally = msg["tally"]
             if isinstance(msg.get("modal"), dict):
                 self.modal = msg["modal"]
+            if isinstance(msg.get("trial"), dict):
+                self.trial = msg["trial"]
+            if isinstance(msg.get("t"), (int, float)):
+                self.clock_off = time.time() - float(msg["t"])   # ~0 on one PC; the sender's clock on another
             self.arrivals.append(self.t_rx)
             got = True
 
@@ -456,6 +461,7 @@ class Tracker:
 
     def __init__(self, results_root=None):
         self.tally = None
+        self.trial, self.clock_off = None, 0.0   # the trial timer (Stream.trial)
         self.results_root = Path(results_root) if results_root else None
         self._times_key, self._times = None, {}
 
@@ -486,13 +492,67 @@ class Tracker:
                                    "mean_success_s": (sum(ok) / len(ok)) if ok else None}
         return {**t, **self._times} if self._times else t
 
+    @staticmethod
+    def clock(sec):
+        sec = max(0.0, float(sec))
+        return f"{int(sec // 60)}:{int(sec % 60):02d}"
+
+    def timer(self, now=None):
+        """(label, time text, state, fraction of the limit or None, limit text) of the trial timer, or None. state:
+        running, over (past the limit), ok, failed, ended."""
+        t = self.trial
+        if not isinstance(t, dict) or not isinstance(t.get("t0"), (int, float)):
+            return None
+        now = (time.time() if now is None else now) - self.clock_off
+        end = t.get("end")
+        el = (float(end) if isinstance(end, (int, float)) else now) - float(t["t0"])
+        if not math.isfinite(el) or el < -5.0 or el > 86400.0:
+            return None
+        lim = t.get("limit")
+        lim = float(lim) if isinstance(lim, (int, float)) and lim > 0 else None
+        if isinstance(end, (int, float)):
+            state = "ok" if t.get("ok") is True else ("failed" if t.get("ok") is False else "ended")
+            tail = {"ok": "assembled", "failed": f"failed ({t.get('reason') or 'not assembled'})", "ended": "ended"}[state]
+        else:
+            state, tail = ("over" if lim is not None and el > lim else "running"), "running"
+        return (f"trial {t.get('idx', '?')}", self.clock(el), state, None if lim is None else min(1.0, max(0.0, el / lim)),
+                tail + ("" if lim is None else f"  |  limit {self.clock(lim)}"))
+
+    def draw_timer(self, imgui):
+        tm = self.timer()
+        if tm is None:
+            return False
+        label, text, state, frac, tail = tm
+        col = {"running": (0.9, 0.9, 0.9, 1.0), "over": (1.0, 0.73, 0.2, 1.0), "ok": (0.4, 0.87, 0.4, 1.0),
+               "failed": (1.0, 0.4, 0.33, 1.0), "ended": (0.67, 0.67, 0.67, 1.0)}[state]
+        imgui.text(label)
+        imgui.same_line()
+        scaled = False
+        try:
+            imgui.set_window_font_scale(1.8)
+            scaled = True
+        except Exception:  # noqa: BLE001 -- an imgui without it: normal size
+            pass
+        imgui.text_colored(imgui.ImVec4(*col), text)
+        if scaled:
+            imgui.set_window_font_scale(1.0)
+        if frac is not None:
+            imgui.progress_bar(float(frac), imgui.ImVec2(230.0, 6.0), "")
+        imgui.text_colored(imgui.ImVec4(0.67, 0.67, 0.67, 1.0), tail)
+        return True
+
     def draw(self, imgui):
-        if not self.tally:
+        if not self.tally and self.timer() is None:
             return
         from kuka_hook_smc import tally_text
         size = imgui.get_io().display_size
         imgui.set_next_window_pos(imgui.ImVec2(size.x - 12, 12), imgui.Cond_.first_use_ever, imgui.ImVec2(1, 0))
         imgui.begin("Success tracker", None, imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_collapse)
+        if self.draw_timer(imgui) and self.tally:
+            imgui.separator()
+        if not self.tally:
+            imgui.end()
+            return
         lines = tally_text(self._with_times(self.tally))
         rate = self.tally.get("rate")
         col = (0.4, 0.87, 0.4, 1.0) if rate is not None and rate >= 0.8 else (
@@ -902,6 +962,7 @@ def main():
             if stream.est is not None:
                 est_win.set(stream.est.get("title", ""), stream.est.get("rows", []))
             tracker.tally = stream.tally
+            tracker.trial, tracker.clock_off = stream.trial, stream.clock_off
             age = None if stream.t_rx is None else now - stream.t_rx
             if msg is None:
                 mode, status = "waiting", f"waiting for a run on udp://{args.bind}:{args.port}"

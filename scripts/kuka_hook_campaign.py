@@ -514,6 +514,8 @@ class Campaign:
             return {**rec, "outcome": "start check failed", "success": False}
         self.io.min_table_mm = self.clear(self.io.joints())
         t0 = time.time()
+        if self.live is not None and hasattr(self.live, "trial"):   # the viewer's trial timer (2026-12-13)
+            self.live.trial({"idx": int(k), "t0": t0, "limit": a.trial_s, "end": None, "ok": None, "reason": None})
         if self.est is not None:
             end, steps, chunks, info = S.explore_episode(
                 pol, self.io, T_fh, T_base_bel, wm, self.guard, a.max_steps, smp0, self.est, self.est_cfg, case, self.log,
@@ -543,6 +545,9 @@ class Campaign:
                 rec["pull_caught"], rec["pull_error"] = None, str(e)
         rec["success"] = bool(declared and rec.get("pull_caught"))
         rec["outcome"] = "assembled" if rec["success"] else ("declared, not caught" if declared else end)
+        if self.live is not None and hasattr(self.live, "trial"):
+            self.live.trial({"idx": int(k), "t0": t0, "limit": a.trial_s, "end": t0 + rec["policy_s"],
+                             "ok": rec["success"], "reason": str(rec["outcome"])[:60]})
         if paused is not None:
             rec.update(paused=end, pause_answer=paused)
             self.quit |= paused == "quit"

@@ -109,6 +109,7 @@ class LiveView:
         self.q, self.text, self.bel, self.seq = None, "", None, 0
         self.tally_ = None  # the campaign's success tally (kuka_hook_campaign): sent with every datagram
         self.modal_ = None  # the controller's last sim modal decision (module docstring, modal): sent with every datagram
+        self.trial_ = None  # the trial's clock for the viewer's timer (trial()): sent with every datagram
         self.est, self.est_sent = None, -EST_EVERY  # the estimates' message; the seq it was last sent with
         self.lock = threading.Lock()  # the worker's sends and send_joints'
         self.jobs = queue.Queue(maxsize=2000)
@@ -145,6 +146,12 @@ class LiveView:
         """The controller's last sim modal recovery decision (a small dict), sent with every datagram."""
         self._put(("modal", dict(d)))
 
+    def trial(self, d):
+        """The trial's clock for the viewer's timer (2026-12-13), sent with every datagram: {"idx", "t0" (wall-clock s,
+        time.time() at the trial's start), "limit" (s or None), "end" (wall-clock s once it ended, else None), "ok"
+        (assembled; None while it runs or if unknown), "reason" (how it ended)}."""
+        self._put(("trial", dict(d)))
+
     def estimates(self, title, rows):
         """The trial's estimates so far (module docstring, est), sent with the next datagram."""
         self._put(("est", {"title": str(title), "rows": np.asarray(rows, dtype=float).round(3).tolist()}))
@@ -164,6 +171,8 @@ class LiveView:
             msg["tally"] = self.tally_
         if self.modal_ is not None:
             msg["modal"] = self.modal_
+        if self.trial_ is not None:
+            msg["trial"] = self.trial_
         if self.est is not None and (src == "est" or self.seq - self.est_sent >= EST_EVERY):
             msg["est"], self.est_sent = self.est, self.seq
         self.seq += 1
@@ -192,6 +201,8 @@ class LiveView:
                         self.tally_ = a[0]
                     elif kind == "modal":
                         self.modal_ = a[0]
+                    elif kind == "trial":
+                        self.trial_ = a[0]
                     elif kind == "est":
                         self.est = {"id": (self.est or {"id": 0})["id"] + 1, **a[0]}
                     self._send(kind)

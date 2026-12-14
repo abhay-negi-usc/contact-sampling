@@ -41,6 +41,7 @@ def relay(live, port, log):
     sk.bind(("127.0.0.1", port))
     log(f"[bridge] relaying the wrapper's estimates from udp://127.0.0.1:{port} to the viewer")
     last_text, last_est, last_tally = None, None, None
+    last_trial = None
     while True:
         try:
             msg = json.loads(sk.recv(65536))
@@ -57,6 +58,9 @@ def relay(live, port, log):
         if isinstance(msg.get("tally"), dict) and msg["tally"] != last_tally:
             last_tally = msg["tally"]
             live.tally(last_tally)
+        if isinstance(msg.get("trial"), dict) and msg["trial"] != last_trial and hasattr(live, "trial"):
+            last_trial = msg["trial"]                    # the viewer's trial timer (2026-12-13)
+            live.trial(last_trial)
         if msg.get("text") and msg["text"] != last_text:
             last_text = msg["text"]
             live.say(last_text)
