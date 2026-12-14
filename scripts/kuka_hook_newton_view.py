@@ -71,18 +71,22 @@ parser.add_argument("--adapter-mm", type=float, help="how far the holder's adapt
 parser.add_argument("--no-holder", action="store_true", help="don't draw the hook's holder")
 parser.add_argument("--estimator-plot", action="store_true", help="(the default now) open the estimator error window")
 parser.add_argument("--no-estimator-plot", action="store_true", help="start with the estimator error window closed")
-parser.add_argument("--part", choices=("hook", "clip"), default="hook",
+parser.add_argument("--part", choices=("hook", "clip", "bnc"), default="hook",
                     help="the parts drawn (2026-12-12): hook + eyelet (contact-sampling meshes), or clip + rail (the checked "
-                         "CAD, --cad-dir); --flange-to-hook / --success-flange are then the clip's mount and seat")
-parser.add_argument("--cad-dir", default="/home/rp/abhay_ws/sunrise-wrapper-abhay/assets/cad/clip",
-                    help="--part clip: Clip.obj and Rail.obj (metres, assembled placement)")
-parser.add_argument("--mode-labels", default="/home/rp/abhay_ws/sim_local/viewer_clip/cone_clip_w0.npz",
-                    help="graph panel: labelled contact poses (contact_cone_modes.py npz: pose x y z mm a b c deg, labels)")
-parser.add_argument("--mode-transitions", default="/home/rp/abhay_ws/sim_local/viewer_clip/transitions_clip.json",
+                         "CAD, --cad-dir), or BNC plug + socket (2026-12-13: calibration.yaml's BNC CAD); --flange-to-hook / "
+                         "--success-flange are then the part's mount and seat")
+parser.add_argument("--cad-dir", default=None,
+                    help="--part clip: Clip.obj and Rail.obj (metres, assembled placement; default sunrise-wrapper-abhay "
+                         "assets/cad/clip); --part bnc: bnc_peg.stl and bnc_hole.stl (mm; default assets/cad/BNC)")
+parser.add_argument("--mode-labels", default=None,
+                    help="graph panel: labelled contact poses (contact_cone_modes.py npz: pose x y z mm a b c deg, labels); "
+                         "default per --part: sim_local/viewer_clip/cone_clip_w0.npz, sim_local/viewer_bnc/cone_bnc_w0.npz")
+parser.add_argument("--mode-transitions", default=None,
                     help="graph panel: mode transitions in the sim sweeps (cone_transitions.py json)")
-parser.add_argument("--mode-frame-g", type=float, nargs=3, default=[-0.25, 0.0, -1.0], metavar=("GX", "GZ", "GB"),
+parser.add_argument("--mode-frame-g", type=float, nargs=3, default=None, metavar=("GX", "GZ", "GB"),
                     help="graph panel: the labelled poses' frame offset T(G) = [Ry(gb deg), (gx, 0, gz) mm] (the clip "
-                         "maps' G2), undone so they are in the CAD (calibrated) frame; 0 0 0 for none")
+                         "maps' G2), undone so they are in the CAD (calibrated) frame; 0 0 0 for none (default: clip -0.25 0 -1, "
+                         "bnc 0 0 0: its CODA map is in the CAD frame)")
 parser.add_argument("--mode-radius", type=float, default=3.0, help="graph panel: mm-eq to the nearest labelled pose, else free")
 parser.add_argument("--mode-panel", choices=("cone", "route", "graph", "both", "none"), default=None,
                     help="contact-mode panel: cone = the data-driven constraint-cone + HDBSCAN modes the controller's sim "
@@ -98,7 +102,23 @@ parser.add_argument("--estimate", choices=("hook", "eyelet", "both"), default="e
                          "is right), or both")
 args = parser.parse_args()
 if args.mode_panel is None:
-    args.mode_panel = "graph" if args.part == "clip" else "cone"
+    args.mode_panel = {"clip": "graph", "bnc": "graph"}.get(args.part, "cone")
+_MODES = {"clip": ("/home/rp/abhay_ws/sim_local/viewer_clip/cone_clip_w0.npz",
+                   "/home/rp/abhay_ws/sim_local/viewer_clip/transitions_clip.json", [-0.25, 0.0, -1.0]),
+          # BNC (2026-12-13): constraint cone + HDBSCAN on the CODA sim map bnc_sim_cad_m1.csv (contact_cone_modes.py,
+          # cone_transitions.py on gpu1 work/cone_bnc_cad): 8 modes, CAD frame
+          "bnc": ("/home/rp/abhay_ws/sim_local/viewer_bnc/cone_bnc_w0.npz",
+                  "/home/rp/abhay_ws/sim_local/viewer_bnc/transitions_bnc.json", [0.0, 0.0, 0.0])}
+_md = _MODES.get(args.part, _MODES["clip"])
+args.mode_labels = args.mode_labels or _md[0]
+args.mode_transitions = args.mode_transitions or _md[1]
+args.mode_frame_g = args.mode_frame_g if args.mode_frame_g is not None else _md[2]
+if args.cad_dir is None:
+    args.cad_dir = "/home/rp/abhay_ws/sunrise-wrapper-abhay/assets/cad/" + ("BNC" if args.part == "bnc" else "clip")
+if args.part == "bnc":
+    args.no_holder = True
+    if tuple(args.eye) == (1.35, 0.55, 0.75) and tuple(args.lookat) == (0.42, -0.15, 0.2):  # aim at the socket
+        args.eye, args.lookat = (1.10, 0.37, 0.44), (0.69, -0.01, 0.08)
 if args.part == "clip":
     args.no_holder = True
     if tuple(args.eye) == (1.35, 0.55, 0.75) and tuple(args.lookat) == (0.42, -0.15, 0.2):  # the hook's defaults: aim at the rail
@@ -177,6 +197,17 @@ def clip_part(name):
     return newton.Mesh(v.astype(np.float32), np.asarray(m.faces, dtype=np.int32).reshape(-1)), v
 
 
+BNC_MESH_TO_FRAME = (np.eye(3), np.array([-5.0, 5.0, 0.0]))  # calibration.yaml families.BNC.cad (mm)
+
+
+def bnc_part(name):
+    """A BNC CAD mesh (mm, assembled placement) in the BNC hole / peg frame (calibration.yaml: mesh_to_frame)."""
+    m = trimesh.load(Path(args.cad_dir) / name, force="mesh")
+    R, t = BNC_MESH_TO_FRAME
+    v = (m.vertices @ R.T + t) * 1e-3
+    return newton.Mesh(v.astype(np.float32), np.asarray(m.faces, dtype=np.int32).reshape(-1)), v
+
+
 class Parts:
     """The hook and its holder on the flange, the real eyelet and the estimated (believed) one: drawn each frame.
     --part clip: the clip on the flange and the rail (the same names are kept: hook = the part on the flange)."""
@@ -184,6 +215,8 @@ class Parts:
     def __init__(self):
         if args.part == "clip":
             (self.hook, self.peg_v), (self.eyelet, _) = clip_part("Clip.obj"), clip_part("Rail.obj")
+        elif args.part == "bnc":
+            (self.hook, self.peg_v), (self.eyelet, _) = bnc_part("bnc_peg.stl"), bnc_part("bnc_hole.stl")
         else:
             self.hook, self.eyelet = part("hook", HOOK_YAW_DEG), part("eyelet", EYELET_YAW_DEG)
             self.peg_v = None
@@ -218,8 +251,8 @@ class Parts:
 class Legend:
     """Which eyelet is which, while both are drawn (bottom right, clear of the panels)."""
 
-    ROWS = (("hook", 1.0, "real clip (measured)" if args.part == "clip" else "real hook (measured)"),
-            ("eyelet", 1.0, "real rail (true pose)" if args.part == "clip" else "real eyelet (true pose)"),
+    ROWS = (("hook", 1.0, {"clip": "real clip (measured)", "bnc": "real BNC plug (measured)"}.get(args.part, "real hook (measured)")),
+            ("eyelet", 1.0, {"clip": "real rail (true pose)", "bnc": "real BNC socket (true pose)"}.get(args.part, "real eyelet (true pose)")),
             ("estimate", BELIEF_OPACITY, {"hook": "estimated hook (where the estimate puts it)",
                                           "eyelet": "estimated eyelet (belief: the pose the policy acts in)",
                                           "both": "estimate: hook and eyelet as the belief has them"}[args.estimate]))
@@ -515,7 +548,11 @@ class Tracker:
             tail = {"ok": "assembled", "failed": f"failed ({t.get('reason') or 'not assembled'})", "ended": "ended"}[state]
         else:
             state, tail = ("over" if lim is not None and el > lim else "running"), "running"
-        return (f"trial {t.get('idx', '?')}", self.clock(el), state, None if lim is None else min(1.0, max(0.0, el / lim)),
+        _m = t.get("method")
+        if not _m and self.tally:
+            _o = self._alt_order(self.tally.get("run"))
+            _m = _o[t["idx"] % len(_o)] if _o and isinstance(t.get("idx"), int) else None
+        return (f"trial {t.get('idx', '?')}" + (f" {str(_m).upper()}" if _m else ""), self.clock(el), state, None if lim is None else min(1.0, max(0.0, el / lim)),
                 tail + ("" if lim is None else f"  |  limit {self.clock(lim)}"))
 
     def draw_timer(self, imgui):
@@ -561,7 +598,99 @@ class Tracker:
         imgui.text_colored(imgui.ImVec4(*(col if rate is not None else (0.67, 0.67, 0.67, 1.0))), lines[1])
         for line in lines[2:]:
             imgui.text(line)
+        try:
+            self._draw_methods(imgui)
+        except Exception as e:  # noqa: BLE001 -- never let the extra lines take the viewer down
+            imgui.text(f"(per-method tally unavailable: {e!r})"[:80])
         imgui.end()
+
+    RESULT_ROOTS = ("/home/rp/abhay_ws/sunrise-wrapper-a0/results",)   # besides --results-root (the BNC / CODA runs)
+
+    def _run_dir(self, run):
+        for root in ([self.results_root] if self.results_root is not None else []) + [Path(r) for r in self.RESULT_ROOTS]:
+            d = Path(root) / str(run)
+            if d.is_dir():
+                return d
+        return None
+
+    def _alt_order(self, run):
+        """The alternating run's method order (experiment_config.json: experiment_config.alternate.order), or None."""
+        if getattr(self, "_order_key", None) != run:
+            self._order_key, self._order = run, None
+            d = self._run_dir(run) if run else None
+            try:
+                ec = json.loads((d / "experiment_config.json").read_text()).get("experiment_config") or {}
+                alt = ec.get("alternate") or {}
+                self._order = list(alt.get("order") or []) or None
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        return self._order
+
+    def _methods_from_files(self, t):
+        """Per-method tallies from the run's trial_*/metadata.json (experiment_config.alternate_method), for runs whose
+        tally does not carry them; read again only when 'ran' changes."""
+        key = (t.get("run"), t.get("ran"))
+        if getattr(self, "_meth_key", None) != key:
+            self._meth_key, self._meth = key, None
+            d = self._run_dir(t.get("run")) if t.get("run") else None
+            if d is not None:
+                rows = []
+                for f in sorted(d.glob("trial_*/metadata.json")):
+                    try:
+                        m = json.loads(f.read_text())
+                    except (OSError, ValueError):
+                        continue
+                    r = m.get("results") or {}
+                    name = ((m.get("setup") or {}).get("experiment_config") or {}).get("alternate_method")
+                    if r and name:
+                        dd = r.get("trial_duration_s")
+                        rows.append((name, bool(r.get("actual_success_end")), float(dd) if isinstance(dd, (int, float)) else None))
+                if rows:
+                    out = {}
+                    for name in dict.fromkeys(n for n, _, _ in rows):
+                        ok = [s_ for n, s_, _ in rows if n == name]
+                        ds = [x for n, _, x in rows if n == name and x is not None]
+                        k, n_ = sum(ok), len(ok)
+                        z = 1.96
+                        if n_:
+                            p_ = k / n_; dn = 1 + z * z / n_; c_ = (p_ + z * z / (2 * n_)) / dn
+                            h_ = z * math.sqrt(p_ * (1 - p_) / n_ + z * z / (4 * n_ * n_)) / dn
+                            ci = [c_ - h_, c_ + h_]
+                        else:
+                            ci = [None, None]
+                        out[name] = {"assembled": k, "ran": n_, "rate": (k / n_) if n_ else None, "ci": ci,
+                                     "mean_trial_s": (sum(ds) / len(ds)) if ds else None, "last": ["Y" if x else "n" for x in ok[-10:]]}
+                    self._meth = out
+        return self._meth
+
+    def _current_method(self):
+        cur = self.tally.get("current") if self.tally else None
+        if cur:
+            return cur
+        t = self.trial if isinstance(self.trial, dict) else {}
+        if t.get("method"):
+            return t["method"]
+        order = self._alt_order(self.tally.get("run")) if self.tally else None
+        if order and isinstance(t.get("idx"), int):
+            return order[t["idx"] % len(order)]
+        return None
+
+    def _draw_methods(self, imgui):
+        methods = self.tally.get("methods") or self._methods_from_files(self.tally)
+        if isinstance(methods, dict) and methods:   # alternating CODA / RL run (run_bnc_alternate, 2026-12-13)
+            imgui.separator()
+            imgui.text("per method (paired offsets):")
+            for name, m in methods.items():
+                r = m.get("rate")
+                lo, hi = m.get("ci", [None, None])
+                c = (0.4, 0.87, 0.4, 1.0) if r is not None and r >= 0.8 else (
+                    (1.0, 0.73, 0.2, 1.0) if r is not None and r >= 0.5 else (1.0, 0.4, 0.33, 1.0))
+                now = "> " if name == self._current_method() else "  "
+                txt = (f"{now}{name.upper():5s} {m.get('assembled', 0)} / {m.get('ran', 0)}"
+                       + (f"  ({100 * r:.0f}%, CI {100 * lo:.0f}-{100 * hi:.0f}%)" if r is not None and lo is not None else "")
+                       + (f"  avg {self.clock(m['mean_trial_s'])}" if m.get("mean_trial_s") else ""))
+                imgui.text_colored(imgui.ImVec4(*(c if r is not None else (0.67, 0.67, 0.67, 1.0))), txt)
+                imgui.text_colored(imgui.ImVec4(0.67, 0.67, 0.67, 1.0), "        last: " + (" ".join(m.get("last", [])) or "--"))
 
 
 class Modes:
@@ -740,7 +869,7 @@ class ConeGraph:
     LEV = 0.52
     DESC = {"clip": {"c1": "rail-top push", "c4": "right arm on the rail edge", "c5": "c4, rolled", "c6": "c4, yawed",
                      "c0": "jam, 3 constraints", "c3": "pitched, arm under the lip", "c2": "pitched, arm under the lip"}}
-    TOL = {"clip": ((3.0, None, 3.0), 3.0), "hook": ((5.0, 5.0, 10.0), 15.0)}   # (x, y, z mm), deg; None: not checked
+    TOL = {"clip": ((3.0, None, 3.0), 3.0), "hook": ((5.0, 5.0, 10.0), 15.0), "bnc": ((3.0, 3.0, 3.0), 5.0)}   # (x, y, z mm), deg
 
     def __init__(self, labels_npz, transitions_json, frame_g, radius, part):
         self.ok, self.true, self.bel, self.trail, self.seated = False, None, None, [], False
@@ -911,7 +1040,7 @@ def main():
     aim(viewer, args.eye, args.lookat)
     est_win = Estimates(not args.no_estimator_plot)
     est_replay = replay_estimates(paths[0].parent, scenes) if frames is not None else {}
-    panel = Panel(("Clip cell" if args.part == "clip" else "Hook cell") + (" (replay)" if args.replay else " (live)"), est_win)
+    panel = Panel({"clip": "Clip cell", "bnc": "BNC cell"}.get(args.part, "Hook cell") + (" (replay)" if args.replay else " (live)"), est_win)
     viewer.register_ui_callback(panel.draw, position="free")
     viewer.register_ui_callback(est_win.draw, position="free")
     viewer.register_ui_callback(Legend(parts).draw, position="free")
@@ -983,15 +1112,15 @@ def main():
             mp.set(np.r_[p, r], np.r_[pb, rb])
         if cone is not None and stream is not None:
             cone.decision = stream.modal
-        if args.part == "clip":   # the arm's links (the chain's hook model is not this part) and the clip's own mesh
+        if args.part in ("clip", "bnc"):   # the arm's links (the chain's hook model is not this part) and the part's own mesh
             Ts, _ = chain.links(q)
             lows = [(float((chain.p[k] @ Ts[k][2, :3] + Ts[k][2, 3]).min()) * 1e3 - args.table_mm, f"A{k + 1}") for k in range(7)]
             Tc = T_flange @ T_fh
-            lows.append((float((parts.peg_v[::25] @ Tc[2, :3] + Tc[2, 3]).min()) * 1e3 - args.table_mm, "clip"))
+            lows.append((float((parts.peg_v[::25] @ Tc[2, :3] + Tc[2, 3]).min()) * 1e3 - args.table_mm, args.part))
             low, low_part = min(lows)
         else:
             low, low_part = chain.clearance(q, T_fh, args.table_mm)
-        pn, hn = ("clip", "rail") if args.part == "clip" else ("hook", "eyelet")
+        pn, hn = {"clip": ("clip", "rail"), "bnc": ("plug", "socket")}.get(args.part, ("hook", "eyelet"))
         panel.content = (mode, status, text[:150],
                          f"{pn} in real {hn}   {p[0]:+6.1f} {p[1]:+6.1f} {p[2]:+6.1f} mm   {r[0]:+6.1f} {r[1]:+6.1f} {r[2]:+6.1f} deg   (blue)",
                          f"{pn} in estimated     {pb[0]:+6.1f} {pb[1]:+6.1f} {pb[2]:+6.1f} mm   {rb[0]:+6.1f} {rb[1]:+6.1f} {rb[2]:+6.1f} deg   (green: the estimate's view)",
